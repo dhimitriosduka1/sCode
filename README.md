@@ -99,9 +99,9 @@ Array cancellation options appear on pending array entries. Running tasks are ca
 
 Browse completed, failed, timed-out, and cancelled jobs, grouped by day. The default range is **7 days**; choose 1 day, 30 days, or a custom lookback from the toolbar. Search by name, job ID, or how a job ended (`failed`, `timeout`), and page through longer histories.
 
-Expand a job to see its exit code, partition, nodes, CPUs, peak memory when reported, and start and end times. Open available stdout and stderr files directly from the job’s details, and the copy of its submit script kept while Active Jobs listed it.
+Expand a job to see its exit code, partition, nodes, CPUs, peak memory when reported, and start and end times. Open available stdout and stderr files from the job’s row or its details, and the copy of its submit script kept while Active Jobs listed it.
 
-For running jobs, **Open Stdout and Stderr Side by Side** opens both logs in a split editor. If both streams use the same file, it opens once.
+For running and finished jobs, **Open Stdout and Stderr Side by Side** opens both logs in a split editor. If both streams use the same file, it opens once.
 
 Log paths are resolved from Slurm metadata and cached paths, including relative paths, `~`, filename placeholders such as `%j` and `%a`, and array task IDs. Historical paths depend on what the extension cached or Slurm still retains.
 
@@ -164,7 +164,7 @@ All settings below use the `slurmClusterManager.` prefix, for example `slurmClus
 | `submitDependencyBehavior` | `"prompt"` | Currently has no effect. Use the editor’s dependency button to submit with dependencies. |
 | `showFairShare` | `true` | Show fair share and pending-job priority details. |
 | `leaderboardTopUserCount` | `10` | Number of top users in Hall of Shame, from `1` to `100`. Your own row remains visible. |
-| `showOpenLogsSideBySideButton` | `true` | Show the split-log button on active jobs. The action remains in the context menu when hidden. |
+| `showOpenLogsSideBySideButton` | `true` | Show the split-log button on active and historical jobs. The action remains in the context menu when hidden. |
 | `openLogFileInPreview` | `true` | Open logs in reusable preview tabs. Set to `false` for permanent tabs. |
 | `mockMode` | `false` | Use built-in sample data without Slurm. |
 
@@ -174,7 +174,7 @@ The extension runs Slurm commands on the host where it is installed, or over SSH
 
 | Feature | When it queries Slurm |
 | --- | --- |
-| Active Jobs and Job History | When views need data, on refresh, and after relevant job actions. Optional auto-refresh defaults to every 30 seconds and is off initially. All active jobs’ details come from one `squeue` request. Expanding a historical job may also query its log paths. |
+| Active Jobs and Job History | When views need data, on refresh, and after relevant job actions. Optional auto-refresh defaults to every 30 seconds and is off initially. All active jobs’ details come from one `squeue` request. Expanding a historical job, or opening its logs from its row, may also query its log paths. |
 | Partition data | At startup, on manual refresh, and every 5 minutes by default. Suggestions, hovers, and GPU warnings reuse the shared snapshot. |
 | Cluster Overview and Hall of Shame | On first opening or explicit refresh; no periodic polling. |
 | Fair share | A shared `sshare` result is cached for 5 minutes. Manually refreshing Active Jobs or Hall of Shame invalidates it. |

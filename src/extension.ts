@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { SlurmJobProvider, SlurmJobItem, StatusCategoryItem, neverRunsDecorationProvider } from './slurmJobProvider';
-import { JobHistoryProvider } from './jobHistoryProvider';
+import { HistoryJobItem, JobHistoryProvider } from './jobHistoryProvider';
 import { PartitionUsageProvider } from './partitionUsageProvider';
 import { CpuPartitionUsageProvider } from './cpuPartitionUsageProvider';
 import { ClusterOverviewProvider } from './clusterOverviewProvider';
@@ -743,24 +743,47 @@ export function activate(context: vscode.ExtensionContext) {
         },
     );
 
+    // A job's log paths: Job History looks them up on first use, and keeps
+    // 'N/A' for a path it could not find
+    const getLogPaths = async (item: any): Promise<{ stdoutPath?: string; stderrPath?: string }> => {
+        if (item instanceof HistoryJobItem) {
+            try {
+                // On a cluster over SSH this runs scontrol, which can take a moment
+                await vscode.window.withProgress(
+                    { location: { viewId: 'slurmHistory' } },
+                    () => jobHistoryProvider.resolveLogPaths(item.job),
+                );
+            } catch (error) {
+                console.error(`Error looking up log paths for job ${item.job.jobId}:`, error);
+            }
+        }
+        const usable = (p: unknown) => (typeof p === 'string' && p && p !== 'N/A' ? p : undefined);
+        return { stdoutPath: usable(item?.job?.stdoutPath), stderrPath: usable(item?.job?.stderrPath) };
+    };
+
     // Register command to open stdout file
     const openStdoutCommand = vscode.commands.registerCommand('slurmJobs.openStdout', async (item: any) => {
-        if (item?.job?.stdoutPath) {
-            await vscode.commands.executeCommand('slurmJobs.openFile', item.job.stdoutPath);
+        const { stdoutPath } = await getLogPaths(item);
+        if (stdoutPath) {
+            await vscode.commands.executeCommand('slurmJobs.openFile', stdoutPath);
+        } else {
+            vscode.window.showWarningMessage(`No stdout path is known for job ${item?.job?.jobId ?? ''}`.trim());
         }
     });
 
     // Register command to open stderr file
     const openStderrCommand = vscode.commands.registerCommand('slurmJobs.openStderr', async (item: any) => {
-        if (item?.job?.stderrPath) {
-            await vscode.commands.executeCommand('slurmJobs.openFile', item.job.stderrPath);
+        const { stderrPath } = await getLogPaths(item);
+        if (stderrPath) {
+            await vscode.commands.executeCommand('slurmJobs.openFile', stderrPath);
+        } else {
+            vscode.window.showWarningMessage(`No stderr path is known for job ${item?.job?.jobId ?? ''}`.trim());
         }
     });
 
     // Register command to open stdout and stderr side by side
     const openLogsSideBySideCommand = vscode.commands.registerCommand('slurmJobs.openLogsSideBySide', async (item: any) => {
-        const stdoutPath = item?.job?.stdoutPath;
-        const stderrPath = item?.job?.stderrPath;
+        const { stdoutPath, stderrPath } = await getLogPaths(item);
 
         if (!stdoutPath && !stderrPath) {
             vscode.window.showWarningMessage('No stdout or stderr path available for this job');
