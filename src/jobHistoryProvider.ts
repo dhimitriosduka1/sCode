@@ -364,6 +364,24 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
     }
 
     /**
+     * Look up a job's stdout/stderr paths the first time they are needed, either
+     * when the job is expanded or when one of its log buttons is clicked.
+     * Paths that cannot be found stay 'N/A'.
+     */
+    async resolveLogPaths(job: HistoryJob): Promise<void> {
+        if (job.stdoutPath !== 'N/A' || job.stderrPath !== 'N/A') {
+            return;
+        }
+        const paths = await this.slurmService.getHistoryJobPaths(job.jobId, {
+            jobName: job.name,
+            nodes: job.nodes,
+        });
+        const account = this.slurmService.getAccount();
+        job.stdoutPath = expandPathPlaceholders(paths.stdoutPath, job.jobId, job.name, job.nodes, undefined, account);
+        job.stderrPath = expandPathPlaceholders(paths.stderrPath, job.jobId, job.name, job.nodes, undefined, account);
+    }
+
+    /**
      * Get children for a job item - fetches paths lazily
      */
     private async getJobChildren(job: HistoryJob): Promise<vscode.TreeItem[]> {
@@ -399,17 +417,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
             ));
         }
 
-        // Lazy-load stdout/stderr paths only when the job is expanded
-        if (job.stdoutPath === 'N/A' && job.stderrPath === 'N/A') {
-            // Paths not yet fetched - fetch them now
-            const paths = await this.slurmService.getHistoryJobPaths(job.jobId, {
-                jobName: job.name,
-                nodes: job.nodes,
-            });
-            const account = this.slurmService.getAccount();
-            job.stdoutPath = expandPathPlaceholders(paths.stdoutPath, job.jobId, job.name, job.nodes, undefined, account);
-            job.stderrPath = expandPathPlaceholders(paths.stderrPath, job.jobId, job.name, job.nodes, undefined, account);
-        }
+        await this.resolveLogPaths(job);
 
         // Add stdout/stderr paths if available (clickable)
         if (job.stdoutPath && job.stdoutPath !== 'N/A') {
