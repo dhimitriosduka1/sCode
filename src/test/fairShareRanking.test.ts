@@ -95,7 +95,7 @@ describe('fair share formatting', () => {
     it('labels the header row with the factor alone', () => {
         const summary = getFairShareSummary(buildFairShareLookup([entry('nova42', 0.71)]), 'nova42')!;
 
-        assert.equal(formatFairShareHeaderLabel(summary), '⚖️ Your fair share: 0.710');
+        assert.equal(formatFairShareHeaderLabel(summary), 'Your fair share: 0.710');
     });
 });
 

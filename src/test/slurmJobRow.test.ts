@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { SlurmJob } from '../slurmService';
-import { describeNeverRunCount, getSlurmJobRowParts } from '../slurmJobRow';
+import { describeNeverRunCount, getSlurmJobRowParts, shouldShowStatusCategory } from '../slurmJobRow';
 import type { DependencyStatus } from '../jobDependencies';
 
 function job(overrides: Partial<SlurmJob>): SlurmJob {
@@ -161,5 +161,22 @@ describe('Pending group summary', () => {
 
     it('says nothing when every pending job can still run', () => {
         assert.equal(describeNeverRunCount(0), undefined);
+    });
+});
+
+describe('Status category visibility', () => {
+    it('keeps Running and Pending visible at (0) when unfiltered, while hiding empty Completing and Other', () => {
+        assert.equal(shouldShowStatusCategory('running', 0, false), true);
+        assert.equal(shouldShowStatusCategory('pending', 0, false), true);
+        assert.equal(shouldShowStatusCategory('completing', 0, false), false);
+        assert.equal(shouldShowStatusCategory('other', 0, false), false);
+    });
+
+    it('shows every non-empty category, and hides all empty categories while searching', () => {
+        for (const category of ['running', 'pending', 'completing', 'other'] as const) {
+            assert.equal(shouldShowStatusCategory(category, 2, false), true);
+            assert.equal(shouldShowStatusCategory(category, 2, true), true);
+            assert.equal(shouldShowStatusCategory(category, 0, true), false);
+        }
     });
 });

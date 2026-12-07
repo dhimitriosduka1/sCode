@@ -133,7 +133,7 @@ Use these figures to compare current availability; actual start times also depen
 
 ### Fair share and priority
 
-The top of **My Jobs** shows your fair share factor, for example `⚖️ Your fair share: 0.214`. With Fair Tree, a higher factor indicates a stronger fair share standing. It is one component of [Slurm’s job priority calculation](https://slurm.schedmd.com/priority_multifactor.html), not a queue position or start-time estimate.
+The top of **My Jobs** shows your fair share factor, for example `Your fair share: 0.214`. With Fair Tree, a higher factor indicates a stronger fair share standing. It is one component of [Slurm’s job priority calculation](https://slurm.schedmd.com/priority_multifactor.html), not a queue position or start-time estimate.
 
 Fair share is tracked per account. The view prioritises an account used by your active jobs, then your default account when available. Hover the row to inspect all your accounts.
 

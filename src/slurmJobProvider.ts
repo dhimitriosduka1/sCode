@@ -11,7 +11,7 @@ import {
     getFairShareSummary,
     rankJobAccounts,
 } from './fairShareRanking';
-import { describeNeverRunCount, getSlurmJobRowParts } from './slurmJobRow';
+import { describeNeverRunCount, getSlurmJobRowParts, shouldShowStatusCategory, StatusCategory } from './slurmJobRow';
 import { DependencyStatus, QueueDependencies } from './jobDependencies';
 import { createMaintenanceWarningItem } from './maintenanceWarningItem';
 import { RefreshGate } from './refreshGate';
@@ -22,11 +22,6 @@ import { countJobsBestEffort } from './jobCount';
 
 import { formatTooltipMarkdown, TooltipDetail } from './tooltipMarkdown';
 
-
-/**
- * Status categories for grouping jobs
- */
-type StatusCategory = 'running' | 'pending' | 'completing' | 'other';
 
 interface CategoryInfo {
     label: string;
@@ -90,10 +85,12 @@ export class StatusCategoryItem extends vscode.TreeItem {
         const info = CATEGORIES[category];
         super(
             `${info.label} (${jobCount})`,
-            jobCount > 0 ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed
+            jobCount > 0 ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None
         );
 
-        this.iconPath = info.icon;
+        this.iconPath = jobCount > 0
+            ? info.icon
+            : new vscode.ThemeIcon(info.icon.id, new vscode.ThemeColor('disabledForeground'));
         this.neverRunJobs = (jobs ?? []).filter((job) => dependencies?.describe(job)?.kind === 'never');
         this.neverRunJobCount = countJobsBestEffort(this.neverRunJobs.map(job => job.jobId));
         this.description = describeNeverRunCount(this.neverRunJobCount);
@@ -372,6 +369,7 @@ export class SubmitScriptItem extends vscode.TreeItem {
 class FairShareItem extends vscode.TreeItem {
     constructor(summary: FairShareSummary) {
         super(formatFairShareHeaderLabel(summary), vscode.TreeItemCollapsibleState.None);
+        this.iconPath = new vscode.ThemeIcon('law');
         this.description = summary.account;
         this.tooltip = new vscode.MarkdownString(formatFairShareTooltip(summary));
         this.contextValue = 'fairShare';
@@ -630,16 +628,8 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
             // All of the user's jobs, whatever the search shows
             const gpuUsageItem = new UserGpuUsageItem(summarizeRunningGpus(this.cachedJobs));
 
-            if (this.cachedJobs.length === 0) {
-                const items: vscode.TreeItem[] = [];
-                if (maintenanceItem) { items.push(maintenanceItem); }
-                items.push(gpuUsageItem);
-                if (fairShareItem) { items.push(fairShareItem); }
-                items.push(new MessageItem('No jobs found', 'info'));
-                return items;
-            }
-
             if (filteredJobs.length === 0 && this.searchFilter) {
+                void vscode.commands.executeCommand('setContext', 'slurmJobs.hasNeverRunJobs', false);
                 const items: vscode.TreeItem[] = [];
                 if (maintenanceItem) { items.push(maintenanceItem); }
                 items.push(gpuUsageItem);
@@ -656,6 +646,8 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
             categories.push(gpuUsageItem);
             if (fairShareItem) { categories.push(fairShareItem); }
 
+            let hasNeverRunJobs = false;
+            const hasSearchFilter = Boolean(this.searchFilter);
             for (const categoryKey of ['running', 'pending', 'completing', 'other'] as StatusCategory[]) {
                 const info = CATEGORIES[categoryKey];
                 const jobsInCat = filteredJobs.filter(job =>
@@ -663,15 +655,16 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
                 );
                 const jobCount = countJobsBestEffort(jobsInCat.map(job => job.jobId));
 
-                if (jobCount > 0) {
+                if (shouldShowStatusCategory(categoryKey, jobCount, hasSearchFilter)) {
                     const item = new StatusCategoryItem(categoryKey, jobCount, jobsInCat, this.cachedDependencies);
                     if (categoryKey === 'pending') {
-                        // Shows the header's action that cancels them (package.json `when`)
-                        void vscode.commands.executeCommand('setContext', 'slurmJobs.hasNeverRunJobs', item.neverRunJobs.length > 0);
+                        hasNeverRunJobs = item.neverRunJobs.length > 0;
                     }
                     categories.push(item);
                 }
             }
+            // Shows the Pending header's action that cancels never-run jobs (package.json `when`)
+            void vscode.commands.executeCommand('setContext', 'slurmJobs.hasNeverRunJobs', hasNeverRunJobs);
 
             return categories;
         } catch (error) {

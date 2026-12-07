@@ -51,6 +51,25 @@ export function getSlurmJobRowParts(job: SlurmJob, dependency?: DependencyStatus
     };
 }
 
+export type StatusCategory = 'running' | 'pending' | 'completing' | 'other';
+
+/**
+ * Whether a status category row should appear in My Jobs:
+ * Running and Pending stay visible at (0) whenever no search filter is active
+ * (including when the queue is empty); Completing, Other, and search results
+ * only show non-empty groups.
+ */
+export function shouldShowStatusCategory(
+    category: StatusCategory,
+    jobCount: number,
+    hasSearchFilter: boolean,
+): boolean {
+    if (jobCount > 0) {
+        return true;
+    }
+    return !hasSearchFilter && (category === 'running' || category === 'pending');
+}
+
 /** What the Pending group's header says about `count` of its jobs never running, in the rows' own words. */
 export function describeNeverRunCount(count: number): string | undefined {
     if (count === 0) {

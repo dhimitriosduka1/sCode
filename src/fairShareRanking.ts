@@ -127,7 +127,7 @@ export function formatFairShareFactor(factor: number): string {
 
 /** Label for the My Jobs header row. */
 export function formatFairShareHeaderLabel(summary: FairShareSummary): string {
-    return `⚖️ Your fair share: ${formatFairShareFactor(summary.fairShareFactor)}`;
+    return `Your fair share: ${formatFairShareFactor(summary.fairShareFactor)}`;
 }
 
 const ACCOUNT_SOURCE_NOTES: Record<Exclude<FairShareAccountSource, 'only'>, string> = {
