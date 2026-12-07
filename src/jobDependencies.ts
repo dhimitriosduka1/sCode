@@ -1,5 +1,19 @@
-import { cleanJobIdForScontrol, extractBaseJobId, SlurmJob } from './slurmService';
-import { countJobsBestEffort, formatDisplayJobId } from './jobCount';
+import {
+    cleanJobIdForScontrol,
+    extractBaseJobId,
+    getStaticNeverRunReason,
+    isDependencyNeverSatisfiedReason,
+    SlurmJob,
+} from './slurmService';
+import {
+    countJobsBestEffort,
+    extractRowTaskRanges,
+    formatDisplayJobId,
+    parseArrayTaskRanges,
+    rangesCoveredBy,
+    rangesIncludeTask,
+    rangesOverlap,
+} from './jobCount';
 
 /**
  * Dependencies between the user's queued jobs, read from the `Dependency`
@@ -73,11 +87,19 @@ export type DependencyStatus =
     | { kind: 'waiting'; jobs: string[]; anyOf: boolean }
     /**
      * Can never start as things stand: jobs it needed to succeed `failed`,
-     * jobs it needed to fail (`afternotok`) `succeeded`, or it `waitsOn` jobs
-     * that themselves never start. All empty when only Slurm's pending reason
-     * says so.
+     * jobs it needed to fail (`afternotok`) `succeeded`, it `waitsOn` jobs
+     * that themselves never start (or form a `circular` cycle), or Slurm
+     * reported a static non-dependency `reason` (e.g. `ReservationDeleted`).
+     * All empty when only Slurm's `DependencyNeverSatisfied` says so.
      */
-    | { kind: 'never'; failed: string[]; succeeded: string[]; waitsOn: string[] };
+    | {
+        kind: 'never';
+        failed: string[];
+        succeeded: string[];
+        waitsOn: string[];
+        circular?: boolean;
+        reason?: string;
+    };
 
 /**
  * What is being cancelled: a whole job or array (`123`), or some of an array's
@@ -97,11 +119,39 @@ export function readCancelTarget(jobId: string): CancelTarget {
 
 /** Whether `task` is in `tasks`, a task list as the cancel command writes it (`1-3,7`). */
 function taskListIncludes(tasks: string, task: number): boolean {
-    return tasks.replace(/%\d+$/, '').split(',').some((part) => {
-        const [bounds, step = 1] = part.split(':');
-        const [start, end = start] = bounds.split('-').map(Number);
-        return task >= start && task <= end && (task - start) % Number(step) === 0;
-    });
+    try {
+        return rangesIncludeTask(parseArrayTaskRanges(tasks), task);
+    } catch {
+        return false;
+    }
+}
+
+/** Whether array row `jobId` contains task `index`, including inside a compressed range (`200_[0-3]`). */
+function rowHasTask(jobId: string, index: number): boolean {
+    const ranges = extractRowTaskRanges(jobId);
+    return ranges !== undefined && rangesIncludeTask(ranges, index);
+}
+
+/** Whether cancelling `target` cancels every task represented by `row`. */
+function coversRow(target: CancelTarget, row: SlurmJob): boolean {
+    if (target.base !== extractBaseJobId(row.jobId)) {
+        return false;
+    }
+    if (target.whole) {
+        return true;
+    }
+    if (target.tasks === undefined) {
+        return row.state === 'PD';
+    }
+    const rowRanges = extractRowTaskRanges(row.jobId);
+    if (!rowRanges) {
+        return false;
+    }
+    try {
+        return rangesCoveredBy(rowRanges, parseArrayTaskRanges(target.tasks));
+    } catch {
+        return false;
+    }
 }
 
 /** How many stranded jobs the cancel dialog names before counting the rest. */
@@ -129,6 +179,21 @@ export function describeStrandedJobs(cancelledName: string, stranded: readonly S
 
 type Outcome = 'open' | 'broken' | 'brokenByCancel';
 
+interface StrandedEntry {
+    failed: string[];
+    succeeded: string[];
+    waitsOn: string[];
+    circular?: boolean;
+    reason?: string;
+}
+
+export interface NeverRunCancelPlan {
+    /** Jobs that must be cancelled because they still cannot start. */
+    cancel: SlurmJob[];
+    /** Jobs in the Never Runs group that cancelling `cancel` unblocks (e.g. `afterany` / `afternotok` / `after`). */
+    freed: SlurmJob[];
+}
+
 /**
  * The dependencies among one snapshot of the user's queue: which pending jobs
  * can never start, and which a cancel would leave unable to start.
@@ -136,8 +201,10 @@ type Outcome = 'open' | 'broken' | 'brokenByCancel';
 export class QueueDependencies {
     private readonly pending: SlurmJob[];
     private readonly byBase = new Map<string, SlurmJob[]>();
+    /** Conditions (`type:jobId`) Slurm has already marked `(failed)` on at least one queued job. */
+    private readonly knownFailedConditions = new Set<string>();
     /** Pending jobs that can never start as things stand, by row job ID. */
-    private readonly stranded = new Map<string, { failed: string[]; succeeded: string[]; waitsOn: string[] }>();
+    private readonly stranded = new Map<string, StrandedEntry>();
 
     constructor(private readonly jobs: readonly SlurmJob[]) {
         for (const job of jobs) {
@@ -150,7 +217,37 @@ export class QueueDependencies {
             }
         }
         this.pending = jobs.filter((job) => job.state === 'PD');
+        for (const job of this.pending) {
+            const parsed = parseDependency(job.dependency);
+            for (const condition of parsed?.conditions ?? []) {
+                if (condition.failed && condition.jobId) {
+                    this.knownFailedConditions.add(`${condition.type}:${condition.jobId}`);
+                    if (condition.jobId.endsWith('_*')) {
+                        this.knownFailedConditions.add(`${condition.type}:${condition.jobId.slice(0, -2)}`);
+                    } else if (/^\d+$/.test(condition.jobId)) {
+                        this.knownFailedConditions.add(`${condition.type}:${condition.jobId}_*`);
+                    } else if (condition.type === 'afterok') {
+                        // Any failed array task guarantees whole-array afterok can never be satisfied
+                        const taskMatch = /^(\d+)_\d+$/.exec(condition.jobId);
+                        if (taskMatch) {
+                            this.knownFailedConditions.add(`afterok:${taskMatch[1]}`);
+                            this.knownFailedConditions.add(`afterok:${taskMatch[1]}_*`);
+                        }
+                    }
+                }
+            }
+        }
         this.findStranded();
+    }
+
+    /**
+     * Whether `condition` has failed: either Slurm marked it `(failed)` on this
+     * job directly, or another queued job already proves the same `type:jobId`
+     * condition failed (Slurm skips re-evaluating dependencies on held jobs).
+     */
+    private isConditionFailed(condition: DependencyCondition): boolean {
+        return condition.failed
+            || (condition.jobId !== undefined && this.knownFailedConditions.has(`${condition.type}:${condition.jobId}`));
     }
 
     /** Use the base ID for a whole pending array, and exact IDs for a subset. */
@@ -194,10 +291,11 @@ export class QueueDependencies {
 
     /**
      * The pending jobs that cancelling `target` leaves unable to start, in job
-     * ID order: those that need it to finish successfully (`afterok`), and in
-     * turn those that need them. They are worked out as if they were cancelled
-     * too, which is the choice offered for them, so a job that only waits for
-     * one of them to end (`afterany`) is not among them: the cancel lets it run.
+     * ID order: those that need it to finish successfully (`afterok`, or
+     * `aftercorr` on a non-array parent / matching array task), and in turn
+     * those that need them. Jobs waiting only for termination or start
+     * (`after`, `afterany`, `afterburstbuffer`, `afternotok`, `singleton`) are
+     * left out because cancelling lets them run.
      */
     strandedByCancel(target: CancelTarget): SlurmJob[] {
         const targets: CancelTarget[] = [target];
@@ -206,8 +304,7 @@ export class QueueDependencies {
         while (changed) {
             changed = false;
             for (const job of this.pending) {
-                const base = extractBaseJobId(job.jobId);
-                if (targets.some((cancelled) => cancelled.base === base)) {
+                if (targets.some((cancelled) => coversRow(cancelled, job))) {
                     continue;
                 }
                 const parsed = parseDependency(job.dependency);
@@ -217,13 +314,9 @@ export class QueueDependencies {
                 const outcomes = this.outcomes(job, parsed, targets);
                 // An already broken dependency does not trigger cancellation.
                 if (isNeverMet(parsed.anyOf, outcomes) && outcomes.includes('brokenByCancel')) {
-                    // The offered cancellation covers every pending row of a dependent array.
-                    for (const row of this.byBase.get(base) ?? []) {
-                        if (row.state === 'PD') {
-                            result.push(row);
-                        }
-                    }
-                    targets.push({ base, whole: true });
+                    // Only this row: other tasks of its array may not depend on the cancelled job
+                    result.push(job);
+                    targets.push(readCancelTarget(job.jobId));
                     changed = true;
                 }
             }
@@ -232,10 +325,110 @@ export class QueueDependencies {
     }
 
     /**
-     * Fills `stranded` with every pending job that can never start: a condition
-     * Slurm marked failed, or one waiting on a job that itself never starts,
-     * which no condition type gets past. Repeated until nothing changes, so
-     * whole chains below a failure are found.
+     * Split a set of Never Runs jobs into the ones that must be cancelled and
+     * the ones that cancelling those jobs will actually unblock (for example an
+     * `afterany`, `afternotok`, `after`, `afterburstbuffer`, or `singleton`
+     * job waiting on a stuck predecessor, plus anything downstream of it).
+     */
+    neverRunCancelPlan(rows: readonly SlurmJob[]): NeverRunCancelPlan {
+        const rowIds = new Set(rows.map((job) => job.jobId));
+        const cancelIds = new Set<string>();
+
+        // Seed with root-cause stuck jobs that cancelling other jobs cannot fix
+        for (const job of rows) {
+            const staticReason = getStaticNeverRunReason(job.pendingReason);
+            const depReasonNever = isDependencyNeverSatisfiedReason(job.pendingReason);
+            const parsed = parseDependency(job.dependency);
+            const alreadyFailed = Boolean(
+                parsed && isNeverMet(parsed.anyOf, parsed.conditions.map((c) => (this.isConditionFailed(c) ? 'broken' : 'open'))),
+            );
+            if (staticReason || depReasonNever || alreadyFailed) {
+                cancelIds.add(job.jobId);
+            }
+        }
+
+        while (true) {
+            const targets = [...cancelIds].map(readCancelTarget);
+            const blocked = new Set<string>(cancelIds);
+            for (const strandedId of this.stranded.keys()) {
+                if (!rowIds.has(strandedId)) {
+                    blocked.add(strandedId);
+                }
+            }
+            const progressing = this.findProgressingJobs(blocked, targets);
+
+            // Propagate cancellations to rows broken by cancelling `targets`
+            let added = false;
+            for (const job of rows) {
+                if (cancelIds.has(job.jobId) || progressing.has(job.jobId)) {
+                    continue;
+                }
+                const parsed = parseDependency(job.dependency);
+                if (!parsed) {
+                    cancelIds.add(job.jobId);
+                    added = true;
+                    continue;
+                }
+                const outcomes = this.outcomes(job, parsed, targets);
+                if (isNeverMet(parsed.anyOf, outcomes) && outcomes.includes('brokenByCancel')) {
+                    cancelIds.add(job.jobId);
+                    added = true;
+                }
+            }
+            if (added) {
+                continue;
+            }
+
+            // Remaining non-progressing rows belong to (or wait on) a pure cycle.
+            // Cancel the cycle core first so downstream `afterany`/`afternotok` jobs are freed.
+            const stuckRemaining = rows.filter((job) => !cancelIds.has(job.jobId) && !progressing.has(job.jobId));
+            if (stuckRemaining.length === 0) {
+                break;
+            }
+            const stuckSet = new Set(stuckRemaining.map((job) => job.jobId));
+            const core = new Set(stuckSet);
+            let peeled = true;
+            while (peeled) {
+                peeled = false;
+                const waitedOn = new Set<string>();
+                for (const job of stuckRemaining) {
+                    if (!core.has(job.jobId)) {
+                        continue;
+                    }
+                    const parsed = parseDependency(job.dependency);
+                    for (const condition of parsed?.conditions ?? []) {
+                        for (const parent of this.jobsFor(job, condition)) {
+                            if (core.has(parent.jobId)) {
+                                waitedOn.add(parent.jobId);
+                            }
+                        }
+                    }
+                }
+                for (const id of [...core]) {
+                    if (!waitedOn.has(id)) {
+                        core.delete(id);
+                        peeled = true;
+                    }
+                }
+            }
+            const toCancel = core.size > 0 ? core : stuckSet;
+            for (const id of toCancel) {
+                cancelIds.add(id);
+            }
+        }
+
+        return {
+            cancel: rows.filter((job) => cancelIds.has(job.jobId)),
+            freed: rows.filter((job) => !cancelIds.has(job.jobId)),
+        };
+    }
+
+    /**
+     * Fills `stranded` with every pending job that can never start:
+     * 1. A static non-dependency Slurm reason (e.g. `ReservationDeleted`, `PartitionTimeLimit`),
+     * 2. A condition Slurm marked `(failed)` or `DependencyNeverSatisfied`,
+     * 3. A job waiting on one that never starts (propagated down chains), or
+     * 4. A circular dependency among queued jobs.
      */
     private findStranded(): void {
         let changed = true;
@@ -245,10 +438,13 @@ export class QueueDependencies {
                 if (this.stranded.has(job.jobId)) {
                     continue;
                 }
+                const staticReason = getStaticNeverRunReason(job.pendingReason);
                 const parsed = parseDependency(job.dependency);
                 const outcomes = parsed ? this.outcomes(job, parsed, []) : [];
+                const depNeverMet = Boolean(parsed && isNeverMet(parsed.anyOf, outcomes));
                 // Slurm's own verdict counts even when the string does not show why
-                if (!(parsed && isNeverMet(parsed.anyOf, outcomes)) && job.pendingReason !== 'DependencyNeverSatisfied') {
+                const depReasonNever = isDependencyNeverSatisfiedReason(job.pendingReason);
+                if (!depNeverMet && !depReasonNever && !staticReason) {
                     continue;
                 }
                 // A broken condition Slurm did not mark failed waits on a job that never starts
@@ -256,14 +452,129 @@ export class QueueDependencies {
                     (parsed?.conditions ?? []).filter(keep).flatMap((condition) => this.labelsFor(job, condition)),
                 );
                 // Slurm fails afternotok when the job it waits on succeeds
-                this.stranded.set(job.jobId, {
-                    failed: labels((condition) => condition.failed && condition.type !== 'afternotok'),
-                    succeeded: labels((condition) => condition.failed && condition.type === 'afternotok'),
-                    waitsOn: labels((condition, index) => !condition.failed && outcomes[index] === 'broken'),
-                });
+                const entry: StrandedEntry = {
+                    failed: labels((condition) => this.isConditionFailed(condition) && condition.type !== 'afternotok'),
+                    succeeded: labels((condition) => this.isConditionFailed(condition) && condition.type === 'afternotok'),
+                    waitsOn: labels((condition, index) => !this.isConditionFailed(condition) && outcomes[index] === 'broken'),
+                };
+                if (staticReason) {
+                    entry.reason = staticReason;
+                }
+                this.stranded.set(job.jobId, entry);
                 changed = true;
             }
         }
+
+        // Catch circular dependencies among remaining pending jobs via fixed-point reachability
+        const progressing = this.findProgressingJobs(new Set(this.stranded.keys()), []);
+        for (const job of this.pending) {
+            if (this.stranded.has(job.jobId) || progressing.has(job.jobId)) {
+                continue;
+            }
+            const parsed = parseDependency(job.dependency);
+            if (!parsed) {
+                continue;
+            }
+            const waitsOn = unique(
+                parsed.conditions
+                    .filter((condition) => !this.conditionCanProgress(job, condition, progressing, []))
+                    .flatMap((condition) => this.labelsFor(job, condition)),
+            );
+            this.stranded.set(job.jobId, {
+                failed: [],
+                succeeded: [],
+                waitsOn,
+                circular: true,
+            });
+        }
+    }
+
+    /** Jobs that can eventually start once `cancelledTargets` are cancelled, assuming `blockedIds` never start. */
+    private findProgressingJobs(
+        blockedIds: ReadonlySet<string>,
+        cancelledTargets: readonly CancelTarget[],
+    ): Set<string> {
+        const progressing = new Set<string>();
+        for (const job of this.jobs) {
+            if (job.state !== 'PD' && !cancelledTargets.some((target) => coversRow(target, job))) {
+                progressing.add(job.jobId);
+            }
+        }
+
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (const job of this.pending) {
+                if (
+                    progressing.has(job.jobId)
+                    || blockedIds.has(job.jobId)
+                    || cancelledTargets.some((target) => coversRow(target, job))
+                ) {
+                    continue;
+                }
+                const parsed = parseDependency(job.dependency);
+                if (!parsed) {
+                    progressing.add(job.jobId);
+                    changed = true;
+                    continue;
+                }
+                const canSatisfy = parsed.anyOf
+                    ? parsed.conditions.some((condition) => this.conditionCanProgress(job, condition, progressing, cancelledTargets))
+                    : parsed.conditions.every((condition) => this.conditionCanProgress(job, condition, progressing, cancelledTargets));
+                if (canSatisfy) {
+                    progressing.add(job.jobId);
+                    changed = true;
+                }
+            }
+        }
+
+        return progressing;
+    }
+
+    private conditionCanProgress(
+        job: SlurmJob,
+        condition: DependencyCondition,
+        progressing: ReadonlySet<string>,
+        cancelledTargets: readonly CancelTarget[],
+    ): boolean {
+        if (this.isConditionFailed(condition)) {
+            return false;
+        }
+        const parentBase = condition.jobId?.split('_')[0];
+        const parentRows = parentBase ? (this.byBase.get(parentBase) ?? []) : [];
+        const parentIsArray = parentRows.some((row) => extractRowTaskRanges(row.jobId) !== undefined);
+        if (condition.jobId) {
+            const row = this.jobsFor(job, condition).find((parent) => parent.jobId === condition.jobId);
+            if (cancelledTargets.some((target) => breaksOnCancel(condition, target, row, parentIsArray))) {
+                return false;
+            }
+        }
+
+        const cancelled = (parent: SlurmJob) => cancelledTargets.some((target) => coversRow(target, parent));
+        const partners = this.jobsFor(job, condition);
+        const parentTask = condition.jobId?.split('_')[1];
+        const isWholeArrayTarget = !parentTask || parentTask === '*';
+        const ownRanges = condition.type === 'aftercorr' && isWholeArrayTarget && parentIsArray
+            ? extractRowTaskRanges(job.jobId)
+            : undefined;
+        if (ownRanges) {
+            const cancelledPartnerRanges = partners
+                .filter(cancelled)
+                .flatMap((parent) => extractRowTaskRanges(parent.jobId) ?? []);
+            if (cancelledPartnerRanges.length > 0 && rangesCoveredBy(ownRanges, cancelledPartnerRanges)) {
+                return false;
+            }
+            const stuckPartnerRanges = partners
+                .filter((parent) => !cancelled(parent) && !progressing.has(parent.jobId))
+                .flatMap((parent) => extractRowTaskRanges(parent.jobId) ?? []);
+            if (stuckPartnerRanges.length > 0 && rangesCoveredBy(ownRanges, stuckPartnerRanges)) {
+                return false;
+            }
+            return true;
+        }
+
+        const uncancelledParents = partners.filter((parent) => !cancelled(parent));
+        return uncancelledParents.every((parent) => progressing.has(parent.jobId));
     }
 
     /** How each of `job`'s conditions stands, given the jobs about to be cancelled. */
@@ -272,28 +583,53 @@ export class QueueDependencies {
     }
 
     private outcome(job: SlurmJob, condition: DependencyCondition, targets: readonly CancelTarget[]): Outcome {
-        if (condition.failed) {
+        if (this.isConditionFailed(condition)) {
             return 'broken';
         }
+        const parentBase = condition.jobId?.split('_')[0];
+        const parentRows = parentBase ? (this.byBase.get(parentBase) ?? []) : [];
+        const parentIsArray = parentRows.some((row) => extractRowTaskRanges(row.jobId) !== undefined);
         if (condition.jobId) {
             // The queue's row for exactly the job or task the condition names, if it has one
             const row = this.jobsFor(job, condition).find((parent) => parent.jobId === condition.jobId);
-            if (targets.some((target) => breaksOnCancel(condition, target, row))) {
+            if (targets.some((target) => breaksOnCancel(condition, target, row, parentIsArray))) {
                 return 'brokenByCancel';
             }
         }
-        // A cancel ends the job, which is all that after, afterany, afternotok and
-        // singleton wait for (afternotok counts a cancel as a failure). aftercorr
-        // is let through too, as breaksOnCancel explains
-        const cancelled = (parent: SlurmJob) => targets.some((target) => target.base === extractBaseJobId(parent.jobId));
-        const parents = this.jobsFor(job, condition).filter((parent) => !cancelled(parent));
+        const cancelled = (parent: SlurmJob) => targets.some((target) => coversRow(target, parent));
+        const partners = this.jobsFor(job, condition);
+        const parentTask = condition.jobId?.split('_')[1];
+        const isWholeArrayTarget = !parentTask || parentTask === '*';
+        const ownRanges = condition.type === 'aftercorr' && isWholeArrayTarget && parentIsArray
+            ? extractRowTaskRanges(job.jobId)
+            : undefined;
+        if (ownRanges && targets.length > 0) {
+            const cancelledPartnerRanges = partners
+                .filter(cancelled)
+                .flatMap((parent) => extractRowTaskRanges(parent.jobId) ?? []);
+            if (cancelledPartnerRanges.length > 0 && rangesCoveredBy(ownRanges, cancelledPartnerRanges)) {
+                return 'brokenByCancel';
+            }
+        }
+        // A cancel ends the job, which is all that after, afterany, afterburstbuffer,
+        // afternotok, and singleton wait for (afternotok counts a cancel as a failure).
+        const parents = partners.filter((parent) => !cancelled(parent));
+        if (ownRanges) {
+            const stuckPartnerRanges = parents
+                .filter((parent) => this.stranded.has(parent.jobId))
+                .flatMap((parent) => extractRowTaskRanges(parent.jobId) ?? []);
+            return stuckPartnerRanges.length > 0 && rangesCoveredBy(ownRanges, stuckPartnerRanges)
+                ? 'broken'
+                : 'open';
+        }
         return parents.some((parent) => this.stranded.has(parent.jobId)) ? 'broken' : 'open';
     }
 
     /**
      * The queued jobs a condition waits for: the array or job it names, or for
      * `singleton`, the user's earlier jobs with the same name. A condition on a
-     * single array task matches only a row for exactly that task.
+     * single array task matches both a dedicated row (`200_1`) and a compressed
+     * row containing that task (`200_[0-3]`).
      */
     private jobsFor(job: SlurmJob, condition: DependencyCondition): SlurmJob[] {
         if (!condition.jobId) {
@@ -304,13 +640,21 @@ export class QueueDependencies {
         const [base, task] = condition.jobId.split('_');
         const rows = this.byBase.get(base) ?? [];
         if (task && task !== '*') {
-            return rows.filter((row) => row.jobId === condition.jobId);
+            const taskNum = Number(task);
+            return rows.filter((row) => row.jobId === condition.jobId || rowHasTask(row.jobId, taskNum));
         }
-        // aftercorr pairs task with task: a task waits only for the one with its own index
-        const partner = condition.type === 'aftercorr'
-            ? rows.filter((row) => row.jobId === `${base}_${job.jobId.split('_')[1]}`)
-            : [];
-        return partner.length > 0 ? partner : rows;
+        // aftercorr pairs task with task: match only parent rows whose indices overlap this row's tasks
+        if (condition.type === 'aftercorr') {
+            const ownRanges = extractRowTaskRanges(job.jobId);
+            const parentIsArray = rows.some((row) => extractRowTaskRanges(row.jobId) !== undefined);
+            if (ownRanges && parentIsArray) {
+                return rows.filter((row) => {
+                    const parentRanges = extractRowTaskRanges(row.jobId);
+                    return parentRanges !== undefined && rangesOverlap(ownRanges, parentRanges);
+                });
+            }
+        }
+        return rows;
     }
 
     /**
@@ -332,17 +676,23 @@ export class QueueDependencies {
 
 /**
  * Whether cancelling `target` means `condition` can never be met. Only
- * `afterok` needs the job to succeed, and cancelling part of an array fails it
- * on the whole array or on a cancelled task with a `row` of its own in the
- * queue. A task cancelled while still inside its array's pending row
+ * `afterok` (and `aftercorr` when targeting a non-array job, which Slurm treats
+ * identically to `afterok`) needs the job to succeed. Cancelling part of an
+ * array fails it on the whole array or on a cancelled task with a `row` of its
+ * own in the queue. A task cancelled while still inside its array's pending row
  * (`123_[4-9]`) has no job record, so Slurm drops a dependency on it rather
- * than failing it, and the job runs. `aftercorr` needs success too, task by
- * task, but is left out: a dependent task whose partner already succeeded
- * still runs, and a dependent array's pending tasks are cancelled together, so
- * offering it could cancel ones that would have run.
+ * than failing it, and the job runs. Per-task `aftercorr` on an array parent is
+ * handled task-by-task in `outcome`.
  */
-function breaksOnCancel(condition: DependencyCondition, target: CancelTarget, row: SlurmJob | undefined): boolean {
-    if (condition.type !== 'afterok') {
+function breaksOnCancel(
+    condition: DependencyCondition,
+    target: CancelTarget,
+    row: SlurmJob | undefined,
+    parentIsArray: boolean,
+): boolean {
+    const needsSuccess = condition.type === 'afterok'
+        || (condition.type === 'aftercorr' && !parentIsArray);
+    if (!needsSuccess) {
         return false;
     }
     const [base, task] = (condition.jobId ?? '').split('_');

@@ -9,12 +9,12 @@ import { countJobsBestEffort } from './jobCount';
 import {
     formatHistoryElapsed,
     formatHistoryJobDescription,
-    formatHistorySearchMessage,
     groupHistoryJobsByEndDate,
     HistoryDateGroup,
     matchesHistorySearch,
     normalizeHistoryDays,
 } from './historyViewModel';
+import { formatSearchMatchSummary } from './slurmJobRow';
 
 /**
  * Tree item representing a job from Job History.
@@ -128,6 +128,20 @@ class HistoryMessageItem extends vscode.TreeItem {
     }
 }
 
+class HistorySearchFilterItem extends vscode.TreeItem {
+    constructor(query: string, matchingJobs: number, totalJobs: number) {
+        super(`Filter: "${query}"`, vscode.TreeItemCollapsibleState.None);
+        this.iconPath = new vscode.ThemeIcon('filter');
+        this.description = formatSearchMatchSummary(matchingJobs, totalJobs);
+        this.tooltip = 'Click to edit search filter';
+        this.contextValue = 'slurmHistorySearchFilter';
+        this.command = {
+            command: 'slurmHistory.search',
+            title: 'Edit Search',
+        };
+    }
+}
+
 /**
  * Pagination control item for the history view
  */
@@ -220,8 +234,9 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
      * Set search filter for job names
      */
     setSearchFilter(filter: string): void {
-        this.searchFilter = filter;
+        this.searchFilter = filter.trim();
         this.currentPage = 0; // Reset to first page when filtering
+        void vscode.commands.executeCommand('setContext', 'slurmHistory.hasSearchFilter', Boolean(this.searchFilter));
         this._onDidChangeTreeData.fire();
     }
 
@@ -231,6 +246,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
     clearSearchFilter(): void {
         this.searchFilter = '';
         this.currentPage = 0;
+        void vscode.commands.executeCommand('setContext', 'slurmHistory.hasSearchFilter', false);
         this._onDidChangeTreeData.fire();
     }
 
@@ -287,12 +303,6 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
         return this.refreshGate.load(async () => {
             const items = await this.loadRootItems();
             showRefreshTime(this.view, this.lastRefreshedAt);
-            if (this.view) {
-                // Only while searching, so a filtered list isn't taken for the whole history
-                this.view.message = this.hasFetchedJobs && this.searchFilter
-                    ? formatHistorySearchMessage(this.searchFilter, this.filteredJobCount, countJobsBestEffort(this.cachedJobs.map(job => job.jobId)))
-                    : undefined;
-            }
             return items;
         });
     }
@@ -327,13 +337,21 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
             this.filteredJobCount = countJobsBestEffort(filteredJobs.map(job => job.jobId));
             const items: vscode.TreeItem[] = [];
 
+            const totalJobCount = countJobsBestEffort(this.cachedJobs.map(job => job.jobId));
+
             if (this.cachedJobs.length === 0) {
+                if (this.searchFilter) {
+                    items.push(new HistorySearchFilterItem(this.searchFilter, 0, 0));
+                }
                 items.push(new HistoryMessageItem(`No jobs in the last ${this.historyDays} days`, 'info'));
                 return items;
             }
 
+            if (this.searchFilter) {
+                items.push(new HistorySearchFilterItem(this.searchFilter, this.filteredJobCount, totalJobCount));
+            }
+
             if (filteredJobs.length === 0) {
-                items.push(new HistoryMessageItem(`No jobs match "${this.searchFilter}"`, 'search'));
                 return items;
             }
 

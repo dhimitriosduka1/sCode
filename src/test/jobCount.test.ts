@@ -1,6 +1,17 @@
 import * as assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { countJobs, countJobsBestEffort, formatDisplayJobId } from '../jobCount';
+import {
+    countJobs,
+    countJobsBestEffort,
+    expandArrayTaskIndices,
+    formatArrayTaskJobId,
+    formatDisplayJobId,
+    getArrayTaskBounds,
+    parseArrayTaskRanges,
+    readArrayTaskList,
+    subtractArrayTaskRanges,
+    validateArrayTaskInput,
+} from '../jobCount';
 
 describe('countJobs', () => {
     it('counts standalone jobs and individual array tasks once each', () => {
@@ -56,5 +67,64 @@ describe('formatDisplayJobId', () => {
         const formatted = formatDisplayJobId(longId);
         assert.equal(formatted, '54206693_[0,2,4,8,10,12,14,16,…]');
         assert.ok(formatted.length <= 32);
+    });
+});
+
+describe('array task selection and range helpers', () => {
+    it('extracts task lists, formats task IDs, and computes stepped bounds', () => {
+        assert.equal(readArrayTaskList('200_3'), '3');
+        assert.equal(readArrayTaskList('200_[0-5%2]'), '0-5');
+        assert.equal(readArrayTaskList('200'), undefined);
+        assert.equal(readArrayTaskList('200_[0-4,...]'), undefined);
+
+        assert.equal(formatArrayTaskJobId('200', '3'), '200_3');
+        assert.equal(formatArrayTaskJobId('200', '0-2,5'), '200_[0-2,5]');
+        assert.equal(formatArrayTaskJobId('200', '0-2,5', '%4'), '200_[0-2,5%4]');
+
+        // 0-9:2 ends at 8, not 9
+        assert.deepEqual(getArrayTaskBounds(parseArrayTaskRanges('0-9:2')), { minIndex: 0, maxIndex: 8 });
+        assert.deepEqual(getArrayTaskBounds(parseArrayTaskRanges('2,5-11:3')), { minIndex: 2, maxIndex: 11 });
+    });
+
+    it('validates single indices, ranges, stepped ranges, mixed lists, overlaps, bounds, and row scope', () => {
+        const bounds = { minIndex: 0, maxIndex: 10 };
+        assert.equal(validateArrayTaskInput('3', { bounds }), undefined);
+        assert.equal(validateArrayTaskInput('0-5', { bounds }), undefined);
+        assert.equal(validateArrayTaskInput('0-10:2', { bounds }), undefined);
+        assert.equal(validateArrayTaskInput('0-2,5,6-10:2', { bounds }), undefined);
+        // 0-9:2 reaches 8, which fits maxIndex: 8
+        assert.equal(validateArrayTaskInput('0-9:2', { bounds: { minIndex: 0, maxIndex: 8 } }), undefined);
+        assert.ok(validateArrayTaskInput('0-9:2', { bounds: { minIndex: 0, maxIndex: 7 } }));
+
+        // Disjoint stepped ranges do not overlap, even on huge intervals
+        assert.equal(validateArrayTaskInput('0-1000000:2,1-1000000:2'), undefined);
+        // Overlapping stepped or plain ranges are rejected
+        assert.match(validateArrayTaskInput('0-10:2,4-8:4') ?? '', /duplicate|overlapping/i);
+        assert.match(validateArrayTaskInput('1,3,3') ?? '', /duplicate|overlapping/i);
+        assert.match(validateArrayTaskInput('0-5,5-8') ?? '', /duplicate|overlapping/i);
+        assert.ok(validateArrayTaskInput('5-2'));
+        assert.ok(validateArrayTaskInput('0-10:0'));
+        assert.ok(validateArrayTaskInput(''));
+
+        // Row-scoped validation catches tasks belonging to other categories
+        const rowRanges = parseArrayTaskRanges('0-2,4-9');
+        assert.equal(validateArrayTaskInput('0-2,5,8', { allowedRanges: rowRanges, allowedLabel: '0-2,4-9' }), undefined);
+        assert.match(
+            validateArrayTaskInput('3', { allowedRanges: rowRanges, allowedLabel: '0-2,4-9' }) ?? '',
+            /0-2,4-9/,
+        );
+        assert.match(
+            validateArrayTaskInput('2-5', { allowedRanges: rowRanges, allowedLabel: '0-2,4-9' }) ?? '',
+            /0-2,4-9/,
+        );
+    });
+
+    it('expands and subtracts task ranges safely', () => {
+        assert.deepEqual(expandArrayTaskIndices(parseArrayTaskRanges('0-4:2,5')), [0, 2, 4, 5]);
+        assert.equal(expandArrayTaskIndices(parseArrayTaskRanges('0-200000')), undefined);
+        assert.deepEqual(
+            subtractArrayTaskRanges(parseArrayTaskRanges('4-10'), parseArrayTaskRanges('5,7-8')),
+            [4, 6, 9, 10],
+        );
     });
 });

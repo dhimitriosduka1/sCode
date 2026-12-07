@@ -5,7 +5,20 @@ import * as path from 'path';
 import { JobPathCache } from './jobPathCache';
 import { SubmitScriptCache } from './submitScriptCache';
 import { quoteForShell } from './shellQuote';
-import { countJobs, countJobsBestEffort } from './jobCount';
+import {
+    ArrayTaskRange,
+    countJobs,
+    countJobsBestEffort,
+    expandArrayTaskIndices,
+    extractRowTaskRanges,
+    formatArrayTaskJobId,
+    formatCompressedArrayTaskList,
+    getArrayTaskBounds,
+    parseArrayTaskRanges,
+    rangesIncludeTask,
+    rangesOverlap,
+    subtractArrayTaskRanges,
+} from './jobCount';
 
 import {
     createMockHistoryJobs,
@@ -42,6 +55,7 @@ const FULL_ARRAY_IDS = 'env SLURM_BITSTR_LEN=0';
  * job refresh path at one extra command instead of one per view.
  */
 export const FAIR_SHARE_CACHE_TTL_MS = 5 * 60 * 1000;
+const ARRAY_THROTTLE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export type SlurmCommandRunner = (command: string, options?: ExecOptions) => Promise<{ stdout: string; stderr: string }>;
 export type SlurmMockModeProvider = () => boolean;
@@ -271,6 +285,10 @@ const PENDING_REASON_INFO: Record<string, Omit<PendingReasonInfo, 'code'>> = {
         label: 'Partition policy',
         description: 'The job violates a configured partition policy or limit.',
     },
+    PartitionCpuLimit: {
+        label: 'Partition CPU limit',
+        description: 'The requested CPU count exceeds the partition CPU limit or the partition currently has no registered nodes.',
+    },
     PartitionDown: {
         label: 'Partition down',
         description: 'The requested partition is down.',
@@ -294,6 +312,10 @@ const PENDING_REASON_INFO: Record<string, Omit<PendingReasonInfo, 'code'>> = {
     Prolog: {
         label: 'Prolog running',
         description: 'The job is waiting for the prolog program to finish.',
+    },
+    QOSJobLimit: {
+        label: 'QOS job limit',
+        description: 'The selected quality of service has reached its maximum job count.',
     },
     QOSNotAllowed: {
         label: 'QOS not allowed',
@@ -1897,6 +1919,7 @@ export class SlurmService {
     private fairShareCache?: { fetchedAt: number; result: FairShareResult };
     private fairSharePending?: Promise<FairShareResult>;
     private defaultAccount?: Promise<string | undefined>;
+    private arrayThrottles = new Map<string, { throttle: number; readAt: number }>();
 
     constructor(
         pathCache?: JobPathCache,
@@ -2006,11 +2029,18 @@ export class SlurmService {
                 return jobs;
             }
 
+            // Split collapsed array rows whose pending reason mixes categories
+            // (e.g. Priority,DependencyNeverSatisfied or Priority,JobHeldUser) per task
+            const { jobs: resolvedJobs, fallbackDetailSource } = await this.splitMixedArrayRows(jobs);
+
             // Detailed info (stdout, stderr, command) for all jobs in one request; scontrol
             // per job only for jobs squeue did not report it for (e.g. an older Slurm)
             const detailsById = await this.getAllJobDetails();
-            await Promise.all(jobs.map(async (job) => {
-                const details = detailsById.get(job.jobId) ?? await this.getJobDetails(job.jobId);
+            await Promise.all(resolvedJobs.map(async (job) => {
+                const fallbackId = fallbackDetailSource.get(job.jobId);
+                const details = detailsById.get(job.jobId)
+                    ?? (fallbackId ? detailsById.get(fallbackId) : undefined)
+                    ?? await this.getJobDetails(job.jobId);
                 // Expand any remaining placeholders in paths
                 job.stdoutPath = expandPathPlaceholders(details.stdoutPath, job.jobId, job.name, job.nodes, details.workDir, this.getAccount());
                 job.stderrPath = expandPathPlaceholders(details.stderrPath, job.jobId, job.name, job.nodes, details.workDir, this.getAccount());
@@ -2019,8 +2049,11 @@ export class SlurmService {
                 job.gpuCount = details.gpuCount;
                 job.gpuType = details.gpuType;
                 job.memory = details.memory;
-                job.dependency = details.dependency;
-                job.queuedSeconds = detailsById.get(job.jobId)?.queuedSeconds;
+                if (!fallbackId) {
+                    job.dependency = details.dependency;
+                }
+                job.queuedSeconds = detailsById.get(job.jobId)?.queuedSeconds
+                    ?? (fallbackId ? detailsById.get(fallbackId)?.queuedSeconds : undefined);
 
                 // Cache the paths for later use in history
                 await this.cacheJobPaths(job.jobId, details.stdoutPath, details.stderrPath, details.workDir);
@@ -2032,12 +2065,127 @@ export class SlurmService {
                 }
             }));
 
-            return jobs;
+            await this.restoreArrayThrottles(resolvedJobs);
+
+            return resolvedJobs;
         } catch (error) {
             // If squeue is not available or fails, return empty array
             // This allows the extension to work gracefully when not on a cluster
             console.error('Failed to fetch SLURM jobs:', error);
             return [];
+        }
+    }
+
+    /**
+     * Split collapsed pending array rows whose comma-separated reason mixes categories
+     * (e.g. `Priority,DependencyNeverSatisfied`) via a single targeted `squeue -r`.
+     * Falls back to keeping the original rows if the extra query fails or returns empty.
+     */
+    private async splitMixedArrayRows(
+        jobs: SlurmJob[],
+    ): Promise<{ jobs: SlurmJob[]; fallbackDetailSource: Map<string, string> }> {
+        const mixed = jobs.filter(isMixedCategoryArrayRow);
+        if (mixed.length === 0) {
+            return { jobs, fallbackDetailSource: new Map() };
+        }
+
+        const baseIds = [...new Set(mixed.map(job => extractBaseJobId(job.jobId)))];
+        try {
+            const { stdout } = await this.commandRunner(
+                `${FULL_ARRAY_IDS} squeue -r -u $USER --jobs=${baseIds.join(',')} --noheader --format="%i|%j|%t|%M|%P|%N|%l|%S|%r|%a|%E"`,
+                { maxBuffer: 32 * 1024 * 1024 },
+            );
+            const perTaskJobs: SlurmJob[] = [];
+            for (const line of stdout.trim().split('\n')) {
+                if (!line.trim()) {
+                    continue;
+                }
+                const parts = line.split('|');
+                if (parts.length < 8) {
+                    continue;
+                }
+                const state = parts[2].trim();
+                const rawDep = parts[10]?.trim();
+                const dependency = rawDep && rawDep !== '(null)' && rawDep !== 'None' && rawDep !== 'N/A'
+                    ? rawDep
+                    : undefined;
+                perTaskJobs.push({
+                    jobId: parts[0].trim(),
+                    name: parts[1].trim(),
+                    state,
+                    time: parts[3].trim(),
+                    partition: parts[4].trim(),
+                    nodes: parts[5].trim() || 'N/A',
+                    timeLimit: parts[6].trim() || 'N/A',
+                    startTime: parts[7].trim() || 'N/A',
+                    account: parts[9]?.trim() || undefined,
+                    pendingReason: state === 'PD' ? normalizePendingReason(parts[8]) : undefined,
+                    dependency,
+                    stdoutPath: 'N/A',
+                    stderrPath: 'N/A',
+                    submitScript: 'N/A',
+                    workDir: 'N/A',
+                });
+            }
+            return replaceMixedArrayRows(jobs, perTaskJobs);
+        } catch {
+            return { jobs, fallbackDetailSource: new Map() };
+        }
+    }
+
+    /**
+     * `squeue` drops the `%throttle` suffix from a collapsed array row (`200_[0-5]`
+     * instead of `200_[0-5%2]`) once any task has its own Slurm job record (such as
+     * after holding or modifying a subset of tasks). Remember throttles seen in
+     * `squeue`, query `scontrol` at most once per ARRAY_THROTTLE_CACHE_TTL_MS for
+     * unthrottled bracketed rows, and restore `%throttle` onto those row IDs.
+     */
+    private async restoreArrayThrottles(jobs: SlurmJob[]): Promise<void> {
+        const now = Date.now();
+        for (const job of jobs) {
+            const match = /%(\d+)\]$/.exec(job.jobId);
+            if (match) {
+                this.arrayThrottles.set(extractBaseJobId(job.jobId), {
+                    throttle: Number(match[1]),
+                    readAt: now,
+                });
+            }
+        }
+
+        const missing = jobs.filter(job => /^\d+_\[[^%\]]+\]$/.test(job.jobId));
+        if (missing.length === 0) {
+            return;
+        }
+
+        const stale = [...new Set(missing.map(job => extractBaseJobId(job.jobId)))]
+            .filter(base => now - (this.arrayThrottles.get(base)?.readAt ?? -Infinity) > ARRAY_THROTTLE_CACHE_TTL_MS);
+
+        if (stale.length > 0) {
+            try {
+                const { stdout } = await this.commandRunner(
+                    stale.map(base => `scontrol -o show job ${quoteForShell(base)} 2>/dev/null || true`).join('; '),
+                );
+                const read = new Map<string, number>();
+                for (const line of stdout.split('\n')) {
+                    const base = /\bArrayJobId=(\d+)/.exec(line)?.[1];
+                    const throttle = /\bArrayTaskThrottle=(\d+)/.exec(line)?.[1];
+                    if (base && throttle) {
+                        read.set(base, Number(throttle));
+                    }
+                }
+                for (const base of stale) {
+                    this.arrayThrottles.set(base, { throttle: read.get(base) ?? 0, readAt: now });
+                }
+            } catch {
+                // Keep squeue's row IDs as-is if scontrol is unavailable
+            }
+        }
+
+        for (const job of missing) {
+            const throttle = this.arrayThrottles.get(extractBaseJobId(job.jobId))?.throttle;
+            if (throttle && throttle > 0) {
+                job.jobId = job.jobId.replace(/\]$/, `%${throttle}]`);
+            }
         }
     }
 
@@ -2176,6 +2324,7 @@ export class SlurmService {
         this.fairShareCache = undefined;
         this.fairSharePending = undefined;
         this.defaultAccount = undefined;
+        this.arrayThrottles.clear();
     }
 
     /**
@@ -2344,18 +2493,219 @@ export class SlurmService {
     }
 
 
+    private removeMockJobsByTargets(jobIds: readonly string[], pendingOnly: boolean): void {
+        const wholeTargets = new Set<string>();
+        const taskTargetsByBase = new Map<string, ArrayTaskRange[]>();
+
+        for (const rawTarget of jobIds) {
+            const trimmed = rawTarget.trim().replace(/%\d+(?=\]$)/, '');
+            const ranges = extractRowTaskRanges(trimmed);
+            if (ranges) {
+                const base = extractBaseJobId(trimmed);
+                const existing = taskTargetsByBase.get(base);
+                if (existing) {
+                    existing.push(...ranges);
+                } else {
+                    taskTargetsByBase.set(base, [...ranges]);
+                }
+            } else if (trimmed) {
+                wholeTargets.add(trimmed);
+            }
+        }
+
+        this.mockJobs = this.getMutableMockJobs().flatMap(job => {
+            if (pendingOnly && job.state !== 'PD') {
+                return [job];
+            }
+            const base = extractBaseJobId(job.jobId);
+            if (wholeTargets.has(job.jobId) || wholeTargets.has(base)) {
+                return [];
+            }
+            const removeRanges = taskTargetsByBase.get(base);
+            const jobRanges = extractRowTaskRanges(job.jobId);
+            if (!removeRanges || !jobRanges || !rangesOverlap(jobRanges, removeRanges)) {
+                return [job];
+            }
+            const remaining = subtractArrayTaskRanges(jobRanges, removeRanges);
+            if (!remaining) {
+                return [job];
+            }
+            if (remaining.length === 0) {
+                return [];
+            }
+            const throttle = /%\d+(?=\]$)/.exec(job.jobId)?.[0] ?? '';
+            return [{
+                ...job,
+                jobId: formatArrayTaskJobId(base, formatCompressedArrayTaskList(remaining), throttle),
+            }];
+        });
+    }
+
+    private updateMockJobsHoldByTargets(
+        jobIds: readonly string[],
+        action: 'hold' | 'release',
+    ): { changedCount: number; blockedAdminCount: number; matched: boolean } {
+        const wholeTargets = new Set<string>();
+        const taskTargetsByBase = new Map<string, ArrayTaskRange[]>();
+
+        for (const rawTarget of jobIds) {
+            const trimmed = rawTarget.trim().replace(/%\d+(?=\]$)/, '');
+            const ranges = extractRowTaskRanges(trimmed);
+            if (ranges) {
+                const base = extractBaseJobId(trimmed);
+                const existing = taskTargetsByBase.get(base);
+                if (existing) {
+                    existing.push(...ranges);
+                } else {
+                    taskTargetsByBase.set(base, [...ranges]);
+                }
+            } else if (trimmed) {
+                wholeTargets.add(trimmed);
+            }
+        }
+
+        let changedCount = 0;
+        let blockedAdminCount = 0;
+        let matched = false;
+
+        this.mockJobs = this.getMutableMockJobs().flatMap(job => {
+            const base = extractBaseJobId(job.jobId);
+            const isWholeMatch = wholeTargets.has(job.jobId) || wholeTargets.has(base);
+            const targetRanges = taskTargetsByBase.get(base);
+            const jobRanges = extractRowTaskRanges(job.jobId);
+            const isRangeMatch = !isWholeMatch && Boolean(targetRanges && jobRanges && rangesOverlap(jobRanges, targetRanges));
+
+            if (!isWholeMatch && !isRangeMatch) {
+                return [job];
+            }
+
+            matched = true;
+            if (job.state !== 'PD' || isMixedCategoryArrayRow(job)) {
+                return [job];
+            }
+
+            const newReason = action === 'hold'
+                ? 'JobHeldUser'
+                : (job.dependency ? 'Dependency' : 'Priority');
+
+            if (isWholeMatch) {
+                if (action === 'release' && isAdminHold(job.pendingReason)) {
+                    blockedAdminCount += countJobsBestEffort([job.jobId]);
+                    return [job];
+                }
+                const eligible = action === 'hold'
+                    ? !isJobHeld(job.pendingReason)
+                    : canUserReleaseJob(job.pendingReason);
+                if (!eligible) {
+                    return [job];
+                }
+                changedCount += countJobsBestEffort([job.jobId]);
+                job.pendingReason = newReason;
+                return [job];
+            }
+
+            // Subset match on a compressed or single array row
+            const expanded = expandArrayTaskIndices(jobRanges!);
+            if (!expanded) {
+                return [job];
+            }
+            const selected: number[] = [];
+            const remaining: number[] = [];
+            for (const index of expanded) {
+                (rangesIncludeTask(targetRanges!, index) ? selected : remaining).push(index);
+            }
+            if (selected.length === 0) {
+                return [job];
+            }
+            if (action === 'release' && isAdminHold(job.pendingReason)) {
+                blockedAdminCount += selected.length;
+                return [job];
+            }
+            const eligible = action === 'hold'
+                ? !isJobHeld(job.pendingReason)
+                : canUserReleaseJob(job.pendingReason);
+            if (!eligible) {
+                return [job];
+            }
+
+            changedCount += selected.length;
+            if (remaining.length === 0) {
+                job.pendingReason = newReason;
+                return [job];
+            }
+
+            const throttle = /%\d+(?=\]$)/.exec(job.jobId)?.[0] ?? '';
+            return [
+                { ...job, jobId: formatArrayTaskJobId(base, formatCompressedArrayTaskList(remaining), throttle) },
+                { ...job, jobId: formatArrayTaskJobId(base, formatCompressedArrayTaskList(selected), throttle), pendingReason: newReason },
+            ];
+        });
+
+        return { changedCount, blockedAdminCount, matched };
+    }
+
+    private updateMockJobsDependencyByTargets(jobId: string, dependency: string): boolean {
+        const trimmed = jobId.trim().replace(/%\d+(?=\]$)/, '');
+        const targetRanges = extractRowTaskRanges(trimmed);
+        const targetBase = extractBaseJobId(trimmed);
+        let matched = false;
+
+        this.mockJobs = this.getMutableMockJobs().flatMap(job => {
+            const base = extractBaseJobId(job.jobId);
+            const applyDep = (target: SlurmJob): SlurmJob => ({
+                ...target,
+                dependency: dependency || undefined,
+                pendingReason: isJobHeld(target.pendingReason)
+                    ? target.pendingReason
+                    : (dependency ? 'Dependency' : 'Priority'),
+            });
+
+            if (!targetRanges) {
+                if (job.jobId !== trimmed && base !== trimmed) {
+                    return [job];
+                }
+                matched = true;
+                return [applyDep(job)];
+            }
+
+            if (base !== targetBase) {
+                return [job];
+            }
+            const jobRanges = extractRowTaskRanges(job.jobId);
+            if (!jobRanges || !rangesOverlap(jobRanges, targetRanges)) {
+                return [job];
+            }
+            matched = true;
+            const expanded = expandArrayTaskIndices(jobRanges);
+            if (!expanded) {
+                return [applyDep(job)];
+            }
+            const selected: number[] = [];
+            const remaining: number[] = [];
+            for (const index of expanded) {
+                (rangesIncludeTask(targetRanges, index) ? selected : remaining).push(index);
+            }
+            if (remaining.length === 0) {
+                return [applyDep(job)];
+            }
+            const throttle = /%\d+(?=\]$)/.exec(job.jobId)?.[0] ?? '';
+            return [
+                { ...job, jobId: formatArrayTaskJobId(base, formatCompressedArrayTaskList(remaining), throttle) },
+                applyDep({ ...job, jobId: formatArrayTaskJobId(base, formatCompressedArrayTaskList(selected), throttle) }),
+            ];
+        });
+
+        return matched;
+    }
+
     /**
      * Cancel a SLURM job using scancel
      * @param jobId The job ID to cancel
      * @returns Object with success status and optional error message
      */
     async cancelJob(jobId: string): Promise<{ success: boolean; message: string }> {
-        const cleanId = jobId.replace(/%\d+/, '');
-
         if (this.isMockMode()) {
-            this.mockJobs = this.getMutableMockJobs().filter(job =>
-                job.jobId.replace(/%\d+/, '') !== cleanId && !job.jobId.startsWith(`${cleanId}_`)
-            );
+            this.removeMockJobsByTargets([jobId], false);
             return { success: true, message: `Job ${jobId} cancelled successfully` };
         }
 
@@ -2368,6 +2718,31 @@ export class SlurmService {
             const errorMessage = error instanceof Error ? error.message : String(error);
             console.error(`Failed to cancel job ${jobId}:`, error);
             return { success: false, message: `Failed to cancel job ${jobId}: ${errorMessage}` };
+        }
+    }
+
+    /**
+     * Cancel a specific list of jobs in bounded `scancel` calls.
+     */
+    async cancelJobs(jobIds: readonly string[]): Promise<{ success: boolean; message: string }> {
+        if (jobIds.length === 0) {
+            return { success: true, message: 'No jobs to cancel.' };
+        }
+        const listed = jobIds.join(', ');
+        if (this.isMockMode()) {
+            this.removeMockJobsByTargets(jobIds, false);
+            return { success: true, message: `Jobs ${listed} cancelled successfully` };
+        }
+
+        try {
+            for (const command of buildScancelCommands('scancel', jobIds)) {
+                await this.commandRunner(command);
+            }
+            return { success: true, message: `Jobs ${listed} cancelled successfully` };
+        } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            console.error(`Failed to cancel jobs ${listed}:`, error);
+            return { success: false, message: `Failed to cancel jobs ${listed}: ${errorMessage}` };
         }
     }
 
@@ -2404,11 +2779,12 @@ export class SlurmService {
      * @param jobIds Whole job/array IDs or explicit task IDs and ranges
      */
     async cancelPendingJobs(jobIds: readonly string[]): Promise<{ success: boolean; message: string }> {
+        if (jobIds.length === 0) {
+            return { success: true, message: 'No pending jobs to cancel.' };
+        }
         const listed = jobIds.join(', ');
         if (this.isMockMode()) {
-            const ids = jobIds.map(jobId => jobId.replace(/%\d+/, ''));
-            this.mockJobs = this.getMutableMockJobs().filter(job => !(job.state === 'PD'
-                && ids.some(jobId => job.jobId.replace(/%\d+/, '') === jobId || job.jobId.startsWith(`${jobId}_`))));
+            this.removeMockJobsByTargets(jobIds, true);
             return { success: true, message: `Pending jobs in ${listed} cancelled successfully` };
         }
 
@@ -2490,19 +2866,17 @@ export class SlurmService {
      */
     async getJobArrayInfo(jobId: string): Promise<{ minIndex: number; maxIndex: number } | null> {
         if (this.isMockMode()) {
-            const indices = this.getMutableMockJobs()
-                .map(job => job.jobId.match(new RegExp(`^${jobId}_(\\d+)$`))?.[1])
-                .filter((index): index is string => index !== undefined)
-                .map(index => parseInt(index, 10));
-
-            if (indices.length > 0) {
-                return {
-                    minIndex: Math.min(...indices),
-                    maxIndex: Math.max(...indices),
-                };
+            const ranges: ArrayTaskRange[] = [];
+            for (const job of this.getMutableMockJobs()) {
+                if (extractBaseJobId(job.jobId) !== jobId) {
+                    continue;
+                }
+                const rowRanges = extractRowTaskRanges(job.jobId);
+                if (rowRanges) {
+                    ranges.push(...rowRanges);
+                }
             }
-
-            return null;
+            return getArrayTaskBounds(ranges) ?? null;
         }
 
         try {
@@ -2511,45 +2885,25 @@ export class SlurmService {
                 { maxBuffer: 32 * 1024 * 1024 },
             );
 
-            // Parse the full ArrayTaskId value
-            // Possible formats: "0-99", "0-99%10", "0,2,4,6-10", "1,3,5", "0-10:2", etc.
-            const arrayFieldMatch = stdout.match(/ArrayTaskId=([^\s]+)/);
-            if (!arrayFieldMatch) {
+            // An array with running or split (e.g. held) tasks emits multiple ArrayTaskId=
+            // blocks; read all of them and compute bounds using normalized stepped endpoints.
+            const matches = [...stdout.matchAll(/\bArrayTaskId=([^\s]+)/g)];
+            if (matches.length === 0) {
                 return null;
             }
 
-            // Strip throttle suffix (e.g., "%10") if present
-            const rawValue = arrayFieldMatch[1].replace(/%\d+$/, '');
-
-            let globalMin = Infinity;
-            let globalMax = -Infinity;
-
-            // Split by comma and process each component
-            const components = rawValue.split(',');
-            for (const component of components) {
-                // Match range with optional step: "0-10" or "0-10:2"
-                const rangeMatch = component.match(/^(\d+)-(\d+)(?::(\d+))?$/);
-                if (rangeMatch) {
-                    const start = parseInt(rangeMatch[1], 10);
-                    const end = parseInt(rangeMatch[2], 10);
-                    globalMin = Math.min(globalMin, start);
-                    globalMax = Math.max(globalMax, end);
-                } else if (/^\d+$/.test(component)) {
-                    // Single index: "5"
-                    const index = parseInt(component, 10);
-                    globalMin = Math.min(globalMin, index);
-                    globalMax = Math.max(globalMax, index);
-                } else {
+            const ranges: ArrayTaskRange[] = [];
+            for (const match of matches) {
+                const rawValue = match[1].replace(/%\d+$/, '');
+                try {
+                    ranges.push(...parseArrayTaskRanges(rawValue));
+                } catch {
                     // Truncated (e.g. "4...") or unrecognized task spec: avoid reporting a misleading bound
                     return null;
                 }
             }
 
-            if (globalMin !== Infinity && globalMax !== -Infinity) {
-                return { minIndex: globalMin, maxIndex: globalMax };
-            }
-
-            return null;
+            return getArrayTaskBounds(ranges) ?? null;
         } catch {
             return null;
         }
@@ -2886,6 +3240,7 @@ export class SlurmService {
 
         try {
             await this.commandRunner(`scontrol update jobid=${cleanId} ArrayTaskThrottle=${throttle}`);
+            this.arrayThrottles.set(cleanId, { throttle, readAt: Date.now() });
             return { success: true, message: `Array task throttle for job ${cleanId} updated to ${throttle} successfully.` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2895,24 +3250,23 @@ export class SlurmService {
     }
 
     /**
-     * Hold a pending SLURM job using scontrol hold
-     * @param jobId The job ID to hold
+     * Hold a pending SLURM job, single array task, or array task range using scontrol hold
+     * @param jobId The job ID (or array task/range ID) to hold
      * @returns Object with success status and message
      */
     async holdJob(jobId: string): Promise<{ success: boolean; message: string }> {
-        const cleanId = cleanJobIdForScontrol(jobId);
-
         if (this.isMockMode()) {
-            const job = this.getMutableMockJobs().find(j => j.jobId === jobId || j.jobId.startsWith(`${cleanId}_`));
-            if (job) {
-                job.pendingReason = 'JobHeldUser';
+            const { matched } = this.updateMockJobsHoldByTargets([jobId], 'hold');
+            if (matched) {
                 return { success: true, message: `Job ${jobId} held successfully (Mock)` };
             }
             return { success: false, message: `Job ${jobId} not found in mock jobs.` };
         }
 
         try {
-            await this.commandRunner(`scontrol hold ${cleanId}`);
+            for (const command of buildScontrolJobCommands('scontrol hold', [jobId])) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Job ${jobId} held successfully.` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2922,29 +3276,121 @@ export class SlurmService {
     }
 
     /**
-     * Release a held SLURM job using scontrol release
-     * @param jobId The job ID to release
+     * Release a held SLURM job, single array task, or array task range using scontrol release
+     * @param jobId The job ID (or array task/range ID) to release
      * @returns Object with success status and message
      */
     async releaseJob(jobId: string): Promise<{ success: boolean; message: string }> {
-        const cleanId = cleanJobIdForScontrol(jobId);
-
         if (this.isMockMode()) {
-            const job = this.getMutableMockJobs().find(j => j.jobId === jobId || j.jobId.startsWith(`${cleanId}_`));
-            if (job) {
-                job.pendingReason = 'Priority';
+            const { changedCount, blockedAdminCount, matched } = this.updateMockJobsHoldByTargets([jobId], 'release');
+            if (changedCount === 0 && blockedAdminCount > 0) {
+                return { success: false, message: `Job ${jobId} is ${ADMIN_HOLD_MESSAGE}.` };
+            }
+            if (matched) {
                 return { success: true, message: `Job ${jobId} released successfully (Mock)` };
             }
             return { success: false, message: `Job ${jobId} not found in mock jobs.` };
         }
 
         try {
-            await this.commandRunner(`scontrol release ${cleanId}`);
+            for (const command of buildScontrolJobCommands('scontrol release', [jobId])) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Job ${jobId} released successfully.` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
             console.error(`Failed to release job ${jobId}:`, error);
+            if (/Access\/permission denied/i.test(errorMessage)) {
+                return { success: false, message: `Job ${jobId} is ${ADMIN_HOLD_MESSAGE}.` };
+            }
             return { success: false, message: `Failed to release job ${jobId}: ${errorMessage}` };
+        }
+    }
+
+    /**
+     * Hold a specific list of pending jobs (leaving already-held, unsplit mixed array rows, and other categories untouched)
+     */
+    async holdPendingJobs(targetJobs: readonly SlurmJob[]): Promise<{ success: boolean; message: string }> {
+        const eligible = targetJobs.filter(job =>
+            job.state === 'PD' && !isJobHeld(job.pendingReason) && !isMixedCategoryArrayRow(job),
+        );
+        if (eligible.length === 0) {
+            return { success: true, message: 'No pending jobs to hold.' };
+        }
+
+        const count = countJobsBestEffort(eligible.map(job => job.jobId));
+
+        if (this.isMockMode()) {
+            const { changedCount } = this.updateMockJobsHoldByTargets(eligible.map(job => job.jobId), 'hold');
+            if (changedCount === 0) {
+                return { success: true, message: 'No pending jobs to hold.' };
+            }
+            return {
+                success: true,
+                message: `Held ${changedCount} pending job${changedCount === 1 ? '' : 's'} (Mock).`,
+            };
+        }
+
+        try {
+            for (const command of buildScontrolJobCommands('scontrol hold', eligible.map(job => job.jobId))) {
+                await this.commandRunner(command);
+            }
+            return {
+                success: true,
+                message: `Held ${count} pending job${count === 1 ? '' : 's'}.`,
+            };
+        } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            console.error('Failed to hold pending jobs:', error);
+            return { success: false, message: `Failed to hold pending jobs: ${errorMessage}` };
+        }
+    }
+
+    /**
+     * Release a specific list of user-releasable held jobs (skipping admin-held jobs and unsplit mixed array rows)
+     */
+    async releaseHeldJobs(targetJobs: readonly SlurmJob[]): Promise<{ success: boolean; message: string }> {
+        const eligible = targetJobs.filter(job =>
+            job.state === 'PD' && canUserReleaseJob(job.pendingReason) && !isMixedCategoryArrayRow(job),
+        );
+        if (eligible.length === 0) {
+            if (targetJobs.some(job => job.state === 'PD' && isAdminHold(job.pendingReason))) {
+                return { success: false, message: `Held jobs are ${ADMIN_HOLD_MESSAGE}.` };
+            }
+            return { success: true, message: 'No held jobs to release.' };
+        }
+
+        const count = countJobsBestEffort(eligible.map(job => job.jobId));
+
+        if (this.isMockMode()) {
+            const { changedCount, blockedAdminCount } = this.updateMockJobsHoldByTargets(eligible.map(job => job.jobId), 'release');
+            if (changedCount === 0) {
+                if (blockedAdminCount > 0) {
+                    return { success: false, message: `Held jobs are ${ADMIN_HOLD_MESSAGE}.` };
+                }
+                return { success: true, message: 'No held jobs to release.' };
+            }
+            return {
+                success: true,
+                message: `Released ${changedCount} held job${changedCount === 1 ? '' : 's'} (Mock).`,
+            };
+        }
+
+        try {
+            for (const command of buildScontrolJobCommands('scontrol release', eligible.map(job => job.jobId))) {
+                await this.commandRunner(command);
+            }
+            return {
+                success: true,
+                message: `Released ${count} held job${count === 1 ? '' : 's'}.`,
+            };
+        } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            console.error('Failed to release held jobs:', error);
+            if (/Access\/permission denied/i.test(errorMessage)) {
+                return { success: false, message: `Failed to release held jobs: one or more jobs are ${ADMIN_HOLD_MESSAGE}.` };
+            }
+            return { success: false, message: `Failed to release held jobs: ${errorMessage}` };
         }
     }
 
@@ -2953,7 +3399,9 @@ export class SlurmService {
      */
     async holdAllPendingJobs(): Promise<{ success: boolean; message: string }> {
         if (this.isMockMode()) {
-            const pendingJobs = this.getMutableMockJobs().filter(job => job.state === 'PD' && !isJobHeld(job.pendingReason));
+            const pendingJobs = this.getMutableMockJobs().filter(job =>
+                job.state === 'PD' && !isJobHeld(job.pendingReason) && !isMixedCategoryArrayRow(job),
+            );
             if (pendingJobs.length === 0) {
                 return { success: true, message: 'No pending jobs to hold.' };
             }
@@ -2967,14 +3415,17 @@ export class SlurmService {
         try {
             const jobs = await this.getJobs();
             // Filter pending jobs that are not already held
-            const pendingNonHeld = jobs.filter(job => job.state === 'PD' && !isJobHeld(job.pendingReason));
+            const pendingNonHeld = jobs.filter(job =>
+                job.state === 'PD' && !isJobHeld(job.pendingReason) && !isMixedCategoryArrayRow(job),
+            );
             if (pendingNonHeld.length === 0) {
                 return { success: true, message: 'No pending jobs to hold.' };
             }
 
-            const ids = pendingNonHeld.map(job => cleanJobIdForScontrol(job.jobId)).join(' ');
             const count = countJobsBestEffort(pendingNonHeld.map(job => job.jobId));
-            await this.commandRunner(`scontrol hold ${ids}`);
+            for (const command of buildScontrolJobCommands('scontrol hold', pendingNonHeld.map(job => job.jobId))) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Successfully held all pending jobs (${count} jobs).` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2984,75 +3435,91 @@ export class SlurmService {
     }
 
     /**
-     * Release all held pending jobs of the user
+     * Release all user-releasable held pending jobs of the user (skipping admin holds)
      */
     async releaseAllPendingJobs(): Promise<{ success: boolean; message: string }> {
         if (this.isMockMode()) {
-            const heldJobs = this.getMutableMockJobs().filter(job => job.state === 'PD' && isJobHeld(job.pendingReason));
+            const allPending = this.getMutableMockJobs().filter(job => job.state === 'PD' && !isMixedCategoryArrayRow(job));
+            const heldJobs = allPending.filter(job => canUserReleaseJob(job.pendingReason));
             if (heldJobs.length === 0) {
+                if (allPending.some(job => isAdminHold(job.pendingReason))) {
+                    return { success: false, message: `Held jobs are ${ADMIN_HOLD_MESSAGE}.` };
+                }
                 return { success: true, message: 'No held jobs to release.' };
             }
             const count = countJobsBestEffort(heldJobs.map(job => job.jobId));
             heldJobs.forEach(job => {
-                job.pendingReason = 'Priority';
+                job.pendingReason = job.dependency ? 'Dependency' : 'Priority';
             });
             return { success: true, message: `Successfully released all held jobs (${count} jobs) (Mock).` };
         }
 
         try {
             const jobs = await this.getJobs();
-            // Filter pending jobs that are held
-            const pendingHeld = jobs.filter(job => job.state === 'PD' && isJobHeld(job.pendingReason));
+            // Filter pending jobs that are held and releasable by a non-admin user
+            const pendingHeld = jobs.filter(job =>
+                job.state === 'PD' && canUserReleaseJob(job.pendingReason) && !isMixedCategoryArrayRow(job),
+            );
             if (pendingHeld.length === 0) {
+                if (jobs.some(job => job.state === 'PD' && isAdminHold(job.pendingReason))) {
+                    return { success: false, message: `Held jobs are ${ADMIN_HOLD_MESSAGE}.` };
+                }
                 return { success: true, message: 'No held jobs to release.' };
             }
 
-            const ids = pendingHeld.map(job => cleanJobIdForScontrol(job.jobId)).join(' ');
             const count = countJobsBestEffort(pendingHeld.map(job => job.jobId));
-            await this.commandRunner(`scontrol release ${ids}`);
+            for (const command of buildScontrolJobCommands('scontrol release', pendingHeld.map(job => job.jobId))) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Successfully released all held jobs (${count} jobs).` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
             console.error('Failed to release all held jobs:', error);
+            if (/Access\/permission denied/i.test(errorMessage)) {
+                return { success: false, message: `Failed to release all held jobs: one or more jobs are ${ADMIN_HOLD_MESSAGE}.` };
+            }
             return { success: false, message: `Failed to release all held jobs: ${errorMessage}` };
         }
     }
 
     /**
-     * Update (or clear) the dependency of a pending SLURM job using scontrol
-     * @param jobId The job ID to update
+     * Update (or clear) the dependency of a pending SLURM job or array task range using scontrol
+     * @param jobId The job ID (or array task/range ID) to update
      * @param dependency The dependency string (e.g., 'afterok:12345'), or empty string to clear
      * @returns Object with success status and message
      */
     async updateJobDependency(jobId: string, dependency: string): Promise<{ success: boolean; message: string }> {
-        const cleanId = cleanJobIdForScontrol(jobId);
+        const displayId = jobId.trim().replace(/%\d+(?=\]$)/, '');
         const depValue = dependency;
 
         if (this.isMockMode()) {
-            const job = this.getMutableMockJobs().find(j => j.jobId === jobId || j.jobId.startsWith(`${cleanId}_`));
-            if (!job) {
+            const matched = this.updateMockJobsDependencyByTargets(jobId, dependency);
+            if (!matched) {
                 return { success: false, message: `Job ${jobId} not found in mock jobs.` };
             }
-            if (dependency) {
-                job.dependency = dependency;
-                job.pendingReason = 'Dependency';
-                return { success: true, message: `Dependency for job ${cleanId} set to "${dependency}" (Mock)` };
-            } else {
-                job.dependency = undefined;
-                job.pendingReason = 'Priority';
-                return { success: true, message: `Dependency for job ${cleanId} cleared (Mock)` };
-            }
+            return {
+                success: true,
+                message: dependency
+                    ? `Dependency for job ${displayId} set to "${dependency}" (Mock)`
+                    : `Dependency for job ${displayId} cleared (Mock)`,
+            };
         }
 
         try {
-            await this.commandRunner(`scontrol update jobid=${cleanId} Dependency=${quoteForShell(depValue)}`);
-            return { success: true, message: dependency
-                ? `Dependency for job ${cleanId} set to "${dependency}" successfully.`
-                : `Dependency for job ${cleanId} cleared successfully.`
+            const targets = formatScancelJobIds(jobId);
+            for (const target of targets) {
+                const jobArg = /^[A-Za-z0-9_.-]+$/.test(target) ? target : quoteForShell(target);
+                await this.commandRunner(`scontrol update jobid=${jobArg} Dependency=${quoteForShell(depValue)}`);
+            }
+            return {
+                success: true,
+                message: dependency
+                    ? `Dependency for job ${displayId} set to "${dependency}" successfully.`
+                    : `Dependency for job ${displayId} cleared successfully.`,
             };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
-            console.error(`Failed to update dependency for job ${cleanId}:`, error);
+            console.error(`Failed to update dependency for job ${displayId}:`, error);
             return { success: false, message: `Failed to update dependency: ${errorMessage}` };
         }
     }
@@ -3121,11 +3588,213 @@ export function getHistoryStateInfo(state: string, exitCode: number): { icon: st
     return { icon: 'circle-outline', color: 'foreground', description: state };
 }
 
+/**
+ * Static non-dependency Slurm pending reasons (from Slurm's job_reason_codes.html)
+ * that prevent a job from running unless the job is modified/cancelled or cluster
+ * policy changes. Dynamic/transient reasons (e.g., AssocGrp*, QOSGrp*, QOSMax*PerUser*,
+ * Max*PerAccount, PartitionNodeLimit, PartitionCpuLimit, ReqNodeNotAvail, Constraints)
+ * are intentionally excluded.
+ */
+const STATIC_NEVER_RUN_REASON_CODES = new Set([
+    'AccountNotAllowed',
+    'BadConstraints',
+    'DeadLine',
+    'InvalidAccount',
+    'InvalidQOS',
+    'MaxMemPerLimit',
+    'PartitionConfig',
+    'PartitionTimeLimit',
+    'QOSNotAllowed',
+    'ReservationDeleted',
+]);
+
+/** Extract Slurm reason code tokens from a raw or normalized `squeue` reason string. */
+export function getPendingReasonCodes(reason: string | undefined): string[] {
+    const normalized = normalizePendingReason(reason);
+    if (!normalized) {
+        return [];
+    }
+    return normalized
+        .split(',')
+        .map(part => part.trim())
+        .filter(part => /^[A-Za-z][A-Za-z0-9]*$/.test(part));
+}
+
+/** Whether a single Slurm reason code represents a static non-dependency condition that cannot clear on its own. */
+export function isStaticNeverRunReasonCode(code: string): boolean {
+    if (STATIC_NEVER_RUN_REASON_CODES.has(code)) {
+        return true;
+    }
+    if (code.startsWith('QOSMin')) {
+        return true;
+    }
+    if ((code.startsWith('AssocMax') || code.startsWith('QOSMax')) && /(?:PerJob(?:Limit)?|PerNode)$/.test(code)) {
+        return true;
+    }
+    return false;
+}
+
+/** Whether a single Slurm reason code means the job can never run as submitted. */
+export function isNeverRunReasonCode(code: string): boolean {
+    return code === 'DependencyNeverSatisfied' || isStaticNeverRunReasonCode(code);
+}
+
+/** Whether a job's pending reason includes `DependencyNeverSatisfied` without mixing in normal runnable reasons. */
+export function isDependencyNeverSatisfiedReason(reason: string | undefined): boolean {
+    const codes = getPendingReasonCodes(reason);
+    return codes.includes('DependencyNeverSatisfied')
+        && codes.every(code => isNeverRunReasonCode(code) || isJobHeld(code));
+}
+
+/**
+ * Returns the first static non-dependency never-run reason code when the row's
+ * pending reason cannot clear on its own (and does not mix in runnable reasons
+ * from an unsplit mixed array row).
+ */
+export function getStaticNeverRunReason(reason: string | undefined): string | undefined {
+    const codes = getPendingReasonCodes(reason);
+    if (codes.length === 0 || !codes.every(code => isNeverRunReasonCode(code) || isJobHeld(code))) {
+        return undefined;
+    }
+    return codes.find(isStaticNeverRunReasonCode);
+}
+
+/** Whether a job's pending reason means it will never run as submitted (dependency or static policy/config violation). */
+export function isNeverRunReason(reason: string | undefined): boolean {
+    const codes = getPendingReasonCodes(reason);
+    return codes.some(isNeverRunReasonCode)
+        && codes.every(code => isNeverRunReasonCode(code) || isJobHeld(code));
+}
+
+/**
+ * Whether a collapsed array row mixes tasks from multiple My Jobs categories or
+ * mixes dependency-waiting tasks with non-dependency tasks (e.g. `Priority,DependencyNeverSatisfied`,
+ * `Priority,JobHeldUser`, `JobHeldUser,JobHeldAdmin`, or `BeginTime,Dependency`).
+ */
+export function isMixedCategoryArrayRow(job: Pick<SlurmJob, 'jobId' | 'state' | 'pendingReason'>): boolean {
+    if (job.state !== 'PD' || !job.jobId.includes('[') || !job.pendingReason?.includes(',')) {
+        return false;
+    }
+    const codes = getPendingReasonCodes(job.pendingReason);
+    if (codes.length < 2) {
+        return false;
+    }
+    const buckets = new Set(codes.map(code => {
+        if (isNeverRunReasonCode(code)) { return 'neverRuns'; }
+        if (isJobHeld(code)) { return isAdminHold(code) ? 'adminHeld' : 'userHeld'; }
+        if (code === 'Dependency') { return 'dependency'; }
+        return 'pending';
+    }));
+    return buckets.size > 1;
+}
+
+/**
+ * Replace mixed-category collapsed array rows with re-compressed sub-rows from a
+ * per-task `squeue -r` snapshot. Keeps held tasks (per hold kind), never-run tasks,
+ * and distinct dependency tasks separated while keeping ordinary pending tasks
+ * (including just-released tasks transiently marked `None`) together in one row.
+ */
+export function replaceMixedArrayRows(
+    originalJobs: readonly SlurmJob[],
+    perTaskJobs: readonly SlurmJob[],
+): { jobs: SlurmJob[]; fallbackDetailSource: Map<string, string> } {
+    const result: SlurmJob[] = [];
+    const fallbackDetailSource = new Map<string, string>();
+
+    for (const job of originalJobs) {
+        if (!isMixedCategoryArrayRow(job)) {
+            result.push(job);
+            continue;
+        }
+
+        const base = extractBaseJobId(job.jobId);
+        const rowRanges = extractRowTaskRanges(job.jobId);
+        if (!rowRanges) {
+            result.push(job);
+            continue;
+        }
+        const throttle = /%\d+(?=\]$)/.exec(job.jobId)?.[0] ?? '';
+
+        const matchingTasks: Array<{ index: number; task: SlurmJob }> = [];
+        for (const task of perTaskJobs) {
+            if (task.state !== 'PD') {
+                continue;
+            }
+            const taskMatch = /^(\d+)_(\d+)$/.exec(task.jobId);
+            if (!taskMatch || taskMatch[1] !== base) {
+                continue;
+            }
+            const index = Number(taskMatch[2]);
+            if (rangesIncludeTask(rowRanges, index)) {
+                matchingTasks.push({ index, task });
+            }
+        }
+
+        if (matchingTasks.length === 0) {
+            result.push(job);
+            continue;
+        }
+
+        const groups = new Map<string, { sample: SlurmJob; indices: number[]; reasons: (string | undefined)[] }>();
+        for (const { index, task } of matchingTasks) {
+            let key: string;
+            if (isNeverRunReason(task.pendingReason)) {
+                key = `never:${task.pendingReason ?? ''}\0${task.dependency ?? ''}`;
+            } else if (isJobHeld(task.pendingReason)) {
+                key = `held:${task.pendingReason ?? ''}\0${task.dependency ?? ''}`;
+            } else if (task.dependency) {
+                key = `dep:${task.dependency}`;
+            } else {
+                key = 'pending';
+            }
+
+            const existing = groups.get(key);
+            if (existing) {
+                existing.indices.push(index);
+                if (!existing.reasons.includes(task.pendingReason)) {
+                    existing.reasons.push(task.pendingReason);
+                }
+            } else {
+                groups.set(key, { sample: task, indices: [index], reasons: [task.pendingReason] });
+            }
+        }
+
+        for (const { sample, indices, reasons } of groups.values()) {
+            const uniqueIndices = [...new Set(indices)].sort((a, b) => a - b);
+            const newJobId = uniqueIndices.length === 1
+                ? `${base}_${uniqueIndices[0]}`
+                : `${base}_[${formatCompressedArrayTaskList(uniqueIndices)}${throttle}]`;
+            const knownReasons = reasons.filter((reason): reason is string => reason !== undefined && reason !== 'None');
+            const pendingReason = knownReasons.length > 0 ? knownReasons.join(',') : reasons[0];
+            result.push({
+                ...sample,
+                jobId: newJobId,
+                pendingReason,
+            });
+            fallbackDetailSource.set(newJobId, job.jobId);
+        }
+    }
+
+    return { jobs: result, fallbackDetailSource };
+}
+
+/** Whether an administrator set the hold (`JobHeldAdmin`), which only an administrator can release. */
+export function isAdminHold(reason: string | undefined): boolean {
+    return /\bJobHeldAdmin\b/.test(reason ?? '');
+}
+
+const ADMIN_HOLD_MESSAGE = 'held by an administrator, so only an administrator can release it';
+
 export function isJobHeld(reason: string | undefined): boolean {
     if (!reason) {
         return false;
     }
-    return reason.includes('Hold') || reason.includes('Held');
+    return reason.includes('Hold') || reason.includes('Held') || /\brequeued held\b/i.test(reason);
+}
+
+/** Whether a held job can be released by a non-admin user. */
+export function canUserReleaseJob(reason: string | undefined): boolean {
+    return isJobHeld(reason) && !isAdminHold(reason);
 }
 
 /**
@@ -3230,6 +3899,50 @@ export function buildScancelCommands(
             countInCurrent = 0;
         }
         current += ` ${quoted}`;
+        countInCurrent += 1;
+    }
+
+    if (countInCurrent > 0) {
+        commands.push(current);
+    }
+
+    return commands;
+}
+
+/**
+ * Pack `scontrol` job-ID targets (preserving array task IDs and ranges,
+ * stripping `%throttle`, and expanding stepped ranges into bounded chunks)
+ * into one or more deduplicated shell commands bounded by `maxCommandLength`.
+ */
+export function buildScontrolJobCommands(
+    prefix: string,
+    jobIds: readonly string[],
+    maxCommandLength: number = MAX_SCANCEL_COMMAND_LENGTH,
+    maxArgLength: number = MAX_SCANCEL_ARG_LENGTH,
+): string[] {
+    const uniqueIds = [
+        ...new Set(
+            jobIds
+                .flatMap(jobId => formatScancelJobIds(jobId, maxArgLength))
+                .filter(Boolean),
+        ),
+    ];
+    if (uniqueIds.length === 0) {
+        return [];
+    }
+
+    const commands: string[] = [];
+    let current = prefix;
+    let countInCurrent = 0;
+
+    for (const id of uniqueIds) {
+        const arg = /^[A-Za-z0-9_.-]+$/.test(id) ? id : quoteForShell(id);
+        if (countInCurrent > 0 && current.length + 1 + arg.length > maxCommandLength) {
+            commands.push(current);
+            current = prefix;
+            countInCurrent = 0;
+        }
+        current += ` ${arg}`;
         countInCurrent += 1;
     }
 

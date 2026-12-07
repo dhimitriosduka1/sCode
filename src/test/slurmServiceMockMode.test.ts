@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { SlurmCommandRunner, SlurmService, isJobHeld } from '../slurmService';
+import { QueueDependencies } from '../jobDependencies';
+import { groupJobsByStatusCategory } from '../slurmJobRow';
 
 function createMockService(): SlurmService {
     const commandRunner: SlurmCommandRunner = async (command) => {
@@ -46,7 +48,7 @@ describe('SlurmService mock mode', () => {
     it('updates mock array jobs when cancelling by state', async () => {
         const service = createMockService();
 
-        assert.deepEqual(await service.getJobArrayInfo('91004'), { minIndex: 3, maxIndex: 3 });
+        assert.deepEqual(await service.getJobArrayInfo('91004'), { minIndex: 3, maxIndex: 10 });
 
         const result = await service.cancelJobByState('91004', 'PENDING');
         const jobs = await service.getJobs();
@@ -281,6 +283,88 @@ describe('SlurmService mock mode', () => {
         // Verify pending jobs are still intact
         let pending = jobs.filter(j => j.state === 'PD');
         assert.equal(pending.length, 7);
+    });
+
+    it('holds and releases targeted categories in mock mode without touching Never Runs', async () => {
+        const service = createMockService();
+
+        const initialJobs = await service.getJobs();
+        const deps = new QueueDependencies(initialJobs);
+        const grouped = groupJobsByStatusCategory(initialJobs, deps);
+
+        // Mock queue has 5 runnable pending rows (11 tasks) and 2 never-run rows (91007, 91008)
+        assert.equal(grouped.pending.length, 5);
+        assert.equal(grouped.neverRuns.length, 2);
+        assert.equal(grouped.held.length, 0);
+
+        const holdResult = await service.holdPendingJobs(grouped.pending);
+        assert.deepEqual(holdResult, {
+            success: true,
+            message: 'Held 11 pending jobs (Mock).',
+        });
+
+        const afterHold = await service.getJobs();
+        const afterHoldGrouped = groupJobsByStatusCategory(afterHold, new QueueDependencies(afterHold));
+        assert.equal(afterHoldGrouped.pending.length, 0);
+        assert.equal(afterHoldGrouped.held.length, 5);
+        assert.equal(afterHoldGrouped.neverRuns.length, 2);
+        assert.equal(afterHoldGrouped.neverRuns.every(j => !isJobHeld(j.pendingReason)), true);
+
+        // Release only the held jobs and verify dependent job restores Dependency reason
+        const releaseResult = await service.releaseHeldJobs(afterHoldGrouped.held);
+        assert.deepEqual(releaseResult, {
+            success: true,
+            message: 'Released 11 held jobs (Mock).',
+        });
+
+        const afterRelease = await service.getJobs();
+        assert.equal(afterRelease.find(j => j.jobId === '91002')?.pendingReason, 'Priority');
+        assert.equal(afterRelease.find(j => j.jobId === '91003')?.pendingReason, 'Dependency');
+    });
+
+    it('cancels only the specified running jobs in mock mode via cancelJobs', async () => {
+        const service = createMockService();
+
+        const result = await service.cancelJobs(['91001']);
+        assert.equal(result.success, true);
+
+        const jobs = await service.getJobs();
+        assert.equal(jobs.some(j => j.jobId === '91001'), false);
+        assert.equal(jobs.some(j => j.jobId === '91006'), true);
+    });
+
+    it('holds, releases, cancels, and updates dependencies on individual array tasks and sub-ranges in mock mode', async () => {
+        const service = createMockService();
+
+        // Hold only single task 91004_3 without touching 91004_[4-10%2]
+        assert.equal((await service.holdJob('91004_3')).success, true);
+        let jobs = await service.getJobs();
+        assert.equal(jobs.find(j => j.jobId === '91004_3')?.pendingReason, 'JobHeldUser');
+        assert.equal(jobs.find(j => j.jobId === '91004_[4-10%2]')?.pendingReason, 'Priority');
+
+        // Hold a sub-range 91004_[5-6] inside 91004_[4-10%2], preserving %2 throttle
+        assert.equal((await service.holdJob('91004_[5-6]')).success, true);
+        jobs = await service.getJobs();
+        assert.equal(jobs.find(j => j.jobId === '91004_[4,7-10%2]')?.pendingReason, 'Priority');
+        assert.equal(jobs.find(j => j.jobId === '91004_[5-6%2]')?.pendingReason, 'JobHeldUser');
+
+        // Release only 91004_5 from 91004_[5-6%2]
+        assert.equal((await service.releaseJob('91004_5')).success, true);
+        jobs = await service.getJobs();
+        assert.equal(jobs.find(j => j.jobId === '91004_5')?.pendingReason, 'Priority');
+        assert.equal(jobs.find(j => j.jobId === '91004_6')?.pendingReason, 'JobHeldUser');
+
+        // Updating dependency on a held task keeps its JobHeldUser hold intact
+        assert.equal((await service.updateJobDependency('91004_6', 'afterok:91001')).success, true);
+        jobs = await service.getJobs();
+        assert.equal(jobs.find(j => j.jobId === '91004_6')?.dependency, 'afterok:91001');
+        assert.equal(jobs.find(j => j.jobId === '91004_6')?.pendingReason, 'JobHeldUser');
+
+        // Cancelling a single task inside a compressed row subtracts only that task
+        assert.equal((await service.cancelJob('91004_8')).success, true);
+        jobs = await service.getJobs();
+        assert.ok(jobs.some(j => j.jobId === '91004_[4,7,9-10%2]'));
+        assert.ok(jobs.some(j => j.jobId === '91004_3'));
     });
 });
 

@@ -225,18 +225,28 @@
         "icon": "$(trash)"
       },
       {
+        "command": "slurmJobs.deselectAllJobs",
+        "title": "Deselect All Jobs",
+        "icon": "$(close-all)"
+      },
+      {
         "command": "slurmJobs.cancelAllPendingJobs",
-        "title": "Cancel All Pending Jobs",
+        "title": "Cancel Pending Jobs",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "slurmJobs.cancelAllHeldJobs",
+        "title": "Cancel Held Jobs",
         "icon": "$(trash)"
       },
       {
         "command": "slurmJobs.cancelNeverRunJobs",
         "title": "Cancel Jobs That Will Never Run",
-        "icon": "$(circle-slash)"
+        "icon": "$(trash)"
       },
       {
         "command": "slurmJobs.cancelAllRunningJobs",
-        "title": "Cancel All Running Jobs",
+        "title": "Cancel Running Jobs",
         "icon": "$(trash)"
       },
       {
@@ -318,12 +328,12 @@
       },
       {
         "command": "slurmJobs.holdAllPendingJobs",
-        "title": "Hold All Pending Jobs",
+        "title": "Hold Pending Jobs",
         "icon": "$(lock)"
       },
       {
         "command": "slurmJobs.releaseAllPendingJobs",
-        "title": "Release All Pending Jobs",
+        "title": "Release Held Jobs",
         "icon": "$(unlock)"
       }
     ],
@@ -334,8 +344,16 @@
           "when": "false"
         },
         {
-          "command": "slurmJobs.cancelNeverRunJobs",
-          "when": "false"
+          "command": "slurmJobs.deselectAllJobs",
+          "when": "slurmJobs.hasCheckedJobs"
+        },
+        {
+          "command": "slurmJobs.clearSearch",
+          "when": "slurmJobs.hasSearchFilter"
+        },
+        {
+          "command": "slurmHistory.clearSearch",
+          "when": "slurmHistory.hasSearchFilter"
         },
         {
           "command": "slurmCluster.disconnect",
@@ -407,14 +425,14 @@
           "group": "navigation@2"
         },
         {
-          "command": "slurmJobs.clearSearch",
-          "when": "view == slurmJobs",
-          "group": "navigation@3"
-        },
-        {
           "command": "slurmJobs.setAutoRefreshInterval",
           "when": "view == slurmJobs",
           "group": "navigation@8"
+        },
+        {
+          "command": "slurmJobs.deselectAllJobs",
+          "when": "view == slurmJobs && slurmJobs.hasCheckedJobs",
+          "group": "navigation@6"
         },
         {
           "command": "slurmJobs.cancelAllJobs",
@@ -430,11 +448,6 @@
           "command": "slurmHistory.search",
           "when": "view == slurmHistory",
           "group": "navigation@3"
-        },
-        {
-          "command": "slurmHistory.clearSearch",
-          "when": "view == slurmHistory",
-          "group": "navigation@4"
         },
         {
           "command": "slurmHistory.previousPage",
@@ -474,13 +487,43 @@
           "group": "actions@1"
         },
         {
-          "command": "slurmJobs.cancelAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPending || viewItem == statusCategoryPendingHasNonHeld || viewItem == statusCategoryPendingHasHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
+          "command": "slurmJobs.clearSearch",
+          "when": "view == slurmJobs && viewItem == slurmJobsSearchFilter",
+          "group": "inline@1"
+        },
+        {
+          "command": "slurmHistory.clearSearch",
+          "when": "view == slurmHistory && viewItem == slurmHistorySearchFilter",
           "group": "inline@1"
         },
         {
           "command": "slurmJobs.cancelAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPending || viewItem == statusCategoryPendingHasNonHeld || viewItem == statusCategoryPendingHasHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
+          "when": "view == slurmJobs && viewItem == statusCategoryPending",
+          "group": "inline@1"
+        },
+        {
+          "command": "slurmJobs.cancelAllPendingJobs",
+          "when": "view == slurmJobs && viewItem == statusCategoryPending",
+          "group": "actions@1"
+        },
+        {
+          "command": "slurmJobs.cancelAllHeldJobs",
+          "when": "view == slurmJobs && (viewItem == statusCategoryHeld || viewItem == statusCategoryHeldReleasable)",
+          "group": "inline@1"
+        },
+        {
+          "command": "slurmJobs.cancelAllHeldJobs",
+          "when": "view == slurmJobs && (viewItem == statusCategoryHeld || viewItem == statusCategoryHeldReleasable)",
+          "group": "actions@1"
+        },
+        {
+          "command": "slurmJobs.cancelNeverRunJobs",
+          "when": "view == slurmJobs && viewItem == statusCategoryNeverRuns",
+          "group": "inline@1"
+        },
+        {
+          "command": "slurmJobs.cancelNeverRunJobs",
+          "when": "view == slurmJobs && viewItem == statusCategoryNeverRuns",
           "group": "actions@1"
         },
         {
@@ -535,7 +578,7 @@
         },
         {
           "command": "slurmJobs.cancelJob",
-          "when": "view == slurmJobs && viewItem == slurmJobPending || view == slurmJobs && viewItem == slurmJobPendingArray || view == slurmJobs && viewItem == slurmJobPendingHeld || view == slurmJobs && viewItem == slurmJobPendingArrayHeld",
+          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "inline@1"
         },
         {
@@ -550,12 +593,12 @@
         },
         {
           "command": "slurmJobs.updateJobDependency",
-          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "inline@3"
         },
         {
           "command": "slurmJobs.cancelJob",
-          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "actions@1"
         },
         {
@@ -570,17 +613,17 @@
         },
         {
           "command": "slurmJobs.updateJobDependency",
-          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "actions@3"
         },
         {
           "command": "slurmJobs.copyJobId",
-          "when": "view == slurmJobs && (viewItem == slurmJob || viewItem == slurmJobArray || viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJob || viewItem == slurmJobArray || viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "inline@5"
         },
         {
           "command": "slurmJobs.copyJobId",
-          "when": "view == slurmJobs && (viewItem == slurmJob || viewItem == slurmJobArray || viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJob || viewItem == slurmJobArray || viewItem == slurmJobPending || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingHeld || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingAdminHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRuns || viewItem == slurmJobNeverRunsArray)",
           "group": "actions@5"
         },
         {
@@ -625,38 +668,28 @@
         },
         {
           "command": "slurmJobs.updateArrayThrottle",
-          "when": "view == slurmJobs && (viewItem == slurmJobArray || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingArrayHeld)",
+          "when": "view == slurmJobs && (viewItem == slurmJobArray || viewItem == slurmJobPendingArray || viewItem == slurmJobPendingArrayHeld || viewItem == slurmJobPendingArrayAdminHeld || viewItem == slurmJobNeverRunsArray)",
           "group": "inline@6"
         },
         {
           "command": "slurmJobs.holdAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPendingHasNonHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
+          "when": "view == slurmJobs && viewItem == statusCategoryPending",
           "group": "inline@2"
         },
         {
           "command": "slurmJobs.holdAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPendingHasNonHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
+          "when": "view == slurmJobs && viewItem == statusCategoryPending",
           "group": "actions@2"
         },
         {
           "command": "slurmJobs.releaseAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPendingHasHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
-          "group": "inline@3"
+          "when": "view == slurmJobs && viewItem == statusCategoryHeldReleasable",
+          "group": "inline@2"
         },
         {
           "command": "slurmJobs.releaseAllPendingJobs",
-          "when": "view == slurmJobs && (viewItem == statusCategoryPendingHasHeld || viewItem == statusCategoryPendingHasNonHeldHasHeld)",
-          "group": "actions@3"
-        },
-        {
-          "command": "slurmJobs.cancelNeverRunJobs",
-          "when": "view == slurmJobs && viewItem =~ /^statusCategoryPending/ && slurmJobs.hasNeverRunJobs",
-          "group": "inline@4"
-        },
-        {
-          "command": "slurmJobs.cancelNeverRunJobs",
-          "when": "view == slurmJobs && viewItem =~ /^statusCategoryPending/ && slurmJobs.hasNeverRunJobs",
-          "group": "actions@4"
+          "when": "view == slurmJobs && viewItem == statusCategoryHeldReleasable",
+          "group": "actions@2"
         }
       ]
     },
