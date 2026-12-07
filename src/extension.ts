@@ -397,11 +397,15 @@ export function activate(context: vscode.ExtensionContext) {
     // turn out to have nothing to show. If Slurm is missing, the same view says so
     // and lists the SSH config's hosts to connect to instead. The checking and
     // no-hosts messages are welcome content, which shows while the list is empty.
+    const sshGuideRegistration = vscode.window.registerTreeDataProvider<vscode.TreeItem>('slurmSshGuide', {
+        getTreeItem: (item) => item,
+        getChildren: () => [],
+    });
     const sshHostsProvider = new SshHostsProvider();
     const slurmStatusView = vscode.window.createTreeView<vscode.TreeItem>('slurmStatus', {
         treeDataProvider: sshHostsProvider,
     });
-    context.subscriptions.push(sshHostsProvider, slurmStatusView);
+    context.subscriptions.push(sshGuideRegistration, sshHostsProvider, slurmStatusView);
     let slurmUnavailable = false;
     let loadedSshConfigFiles = new Set<string>();
     // `refreshViews` re-renders the job views for wherever commands now run. It
@@ -437,18 +441,25 @@ export function activate(context: vscode.ExtensionContext) {
         loadedSshConfigFiles = new Set(hosts.map((host) => host.configFile));
         sshHostsProvider.setHosts(hosts);
         if (!available) {
-            await vscode.commands.executeCommand(
-                'setContext',
-                'slurmClusterManager.hasSshConfig',
-                hasSshConfigFile(),
-            );
+            await Promise.all([
+                vscode.commands.executeCommand(
+                    'setContext',
+                    'slurmClusterManager.hasSshConfig',
+                    hasSshConfigFile(),
+                ),
+                vscode.commands.executeCommand(
+                    'setContext',
+                    'slurmClusterManager.hasSshHosts',
+                    hosts.length > 0,
+                ),
+            ]);
+        } else {
+            await vscode.commands.executeCommand('setContext', 'slurmClusterManager.hasSshHosts', false);
         }
         const notice = connection.kind === 'local' ? connection.notice : undefined;
-        slurmStatusView.message = hosts.length > 0
-            ? `${notice ?? 'No Slurm on this machine.'} Connect to a cluster:`
-            : notice;
+        slurmStatusView.message = notice;
         if (!available) {
-            slurmStatusView.title = 'Slurm Not Available';
+            slurmStatusView.title = hosts.length > 0 ? 'SSH Hosts' : 'Slurm Not Available';
         }
         const setStatus = async () => {
             const canSubmit = isMockModeEnabled() || (available && clusterConnection.hasSharedFileSystem());

@@ -51,10 +51,19 @@
     "views": {
       "slurm-explorer": [
         {
+          "id": "slurmSshGuide",
+          "name": "How to Connect",
+          "icon": "$(info)",
+          "contextualTitle": "SLURM Cluster",
+          "visibility": "visible",
+          "when": "slurmClusterManager.slurmStatus == unavailable && slurmClusterManager.hasSshHosts"
+        },
+        {
           "id": "slurmStatus",
           "name": "Checking for Slurm",
           "icon": "$(warning)",
           "contextualTitle": "SLURM Cluster",
+          "visibility": "visible",
           "when": "slurmClusterManager.slurmStatus != available"
         },
         {
@@ -103,18 +112,23 @@
     },
     "viewsWelcome": [
       {
+        "view": "slurmSshGuide",
+        "contents": "No local Slurm was found on this machine. Connect to a cluster over SSH:\n• Click a host below (or its $(plug) plug icon) to connect.\n• Click the $(edit) pencil icon or the button below to edit ~/.ssh/config — saving reloads hosts automatically.\n• Click the $(refresh) refresh icon to reload hosts manually.\n[Edit ~/.ssh/config](command:slurmStatus.openSshConfig)",
+        "when": "slurmClusterManager.slurmStatus == unavailable && slurmClusterManager.hasSshHosts"
+      },
+      {
         "view": "slurmStatus",
         "contents": "Checking whether Slurm is available on this machine…",
         "when": "!slurmClusterManager.slurmStatus && slurmClusterManager.connection != connecting"
       },
       {
         "view": "slurmStatus",
-        "contents": "Slurm is not available on this machine: the squeue command was not found. No ~/.ssh/config file was found.\n[Create SSH Config](command:slurmStatus.openSshConfig)",
+        "contents": "Slurm is not available on this machine: the squeue command was not found. No ~/.ssh/config file was found.\nClick below to create ~/.ssh/config, add a Host entry for your cluster, and save — hosts appear automatically.\n[Create ~/.ssh/config](command:slurmStatus.openSshConfig)",
         "when": "slurmClusterManager.slurmStatus == unavailable && !slurmClusterManager.hasSshConfig"
       },
       {
         "view": "slurmStatus",
-        "contents": "Slurm is not available on this machine: the squeue command was not found. No hosts to connect to were found in ~/.ssh/config.\n[Open SSH Config](command:slurmStatus.openSshConfig)",
+        "contents": "Slurm is not available on this machine: the squeue command was not found. No hosts to connect to were found in ~/.ssh/config.\nClick below (or use the $(edit) pencil icon in the top-right) to open ~/.ssh/config, add a Host entry, and save — hosts appear automatically.\n[Edit ~/.ssh/config](command:slurmStatus.openSshConfig)",
         "when": "slurmClusterManager.slurmStatus == unavailable && slurmClusterManager.hasSshConfig"
       }
     ],
@@ -126,9 +140,9 @@
       },
       {
         "command": "slurmStatus.openSshConfig",
-        "title": "Open SSH Config",
+        "title": "Edit SSH Config (~/.ssh/config)",
         "category": "SLURM",
-        "icon": "$(gear)"
+        "icon": "$(edit)"
       },
       {
         "command": "slurmStatus.connect",
