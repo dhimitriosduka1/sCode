@@ -5,7 +5,7 @@ import * as path from 'path';
 import { JobPathCache } from './jobPathCache';
 import { SubmitScriptCache } from './submitScriptCache';
 import { quoteForShell } from './shellQuote';
-import { countJobs } from './jobCount';
+import { countJobs, countJobsBestEffort } from './jobCount';
 
 import {
     createMockHistoryJobs,
@@ -1277,7 +1277,7 @@ export function parseClusterLeaderboardOutput(stdout: string): ClusterLeaderboar
 
         if (gpuAllocations.length > 0) {
             const jobGpuCount = sumGpuAllocations(gpuAllocations);
-            gpuJobCounts.set(user, (gpuJobCounts.get(user) || 0) + countJobs([jobId]));
+            gpuJobCounts.set(user, (gpuJobCounts.get(user) || 0) + countJobsBestEffort([jobId]));
             gpuCounts.set(user, (gpuCounts.get(user) || 0) + jobGpuCount);
 
             if (!gpuTypesByUser.has(user)) {
@@ -1338,7 +1338,7 @@ export function parseClusterAccountOverviewOutput(stdout: string): ClusterAccoun
         }
 
         const jobGpuCount = sumGpuAllocations(gpuAllocations);
-        const jobCount = countJobs([jobId]);
+        const jobCount = countJobsBestEffort([jobId]);
         gpuJobCounts.set(account, (gpuJobCounts.get(account) || 0) + jobCount);
         gpuCounts.set(account, (gpuCounts.get(account) || 0) + jobGpuCount);
 
@@ -1780,9 +1780,9 @@ export function parsePartitionUsageOutput(
 
         if (state === 'R' || state === 'RUNNING') {
             const entry = getEntry(partitionInfos[0].partition, partitionInfos[0].isDefault);
-            entry.runningJobs += countJobs([jobId]);
+            entry.runningJobs += countJobsBestEffort([jobId]);
         } else if (state === 'PD' || state === 'PENDING') {
-            const jobCount = countJobs([jobId]);
+            const jobCount = countJobsBestEffort([jobId]);
             for (const partitionInfo of partitionInfos) {
                 const entry = getEntry(partitionInfo.partition, partitionInfo.isDefault);
                 entry.pendingJobs += jobCount;
@@ -1805,8 +1805,8 @@ export function parsePartitionUsageOutput(
         entries: allEntries.filter(entry => entry.totalGpus > 0),
         clusterAllocatedGpus,
         clusterAvailableGpus,
-        pendingGpuJobs: countJobs(pendingGpuJobIds),
-        pendingCpuJobs: countJobs(pendingCpuJobIds),
+        pendingGpuJobs: countJobsBestEffort(pendingGpuJobIds),
+        pendingCpuJobs: countJobsBestEffort(pendingCpuJobIds),
         cpuOnlyEntries: allEntries.filter(entry => entry.totalGpus === 0),
     };
 }
@@ -2357,7 +2357,9 @@ export class SlurmService {
         }
 
         try {
-            await this.commandRunner(`scancel ${quoteForShell(formatScancelJobId(jobId))}`);
+            for (const command of buildScancelCommands('scancel', [jobId])) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Job ${jobId} cancelled successfully` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2408,8 +2410,9 @@ export class SlurmService {
         }
 
         try {
-            const targets = jobIds.map(jobId => quoteForShell(formatScancelJobId(jobId)));
-            await this.commandRunner(`scancel --state=PENDING ${targets.join(' ')}`);
+            for (const command of buildScancelCommands('scancel --state=PENDING', jobIds)) {
+                await this.commandRunner(command);
+            }
             return { success: true, message: `Pending jobs in ${listed} cancelled successfully` };
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2500,7 +2503,10 @@ export class SlurmService {
         }
 
         try {
-            const { stdout } = await this.commandRunner(`scontrol show job ${jobId}`);
+            const { stdout } = await this.commandRunner(
+                `${FULL_ARRAY_IDS} scontrol show job ${jobId}`,
+                { maxBuffer: 32 * 1024 * 1024 },
+            );
 
             // Parse the full ArrayTaskId value
             // Possible formats: "0-99", "0-99%10", "0,2,4,6-10", "1,3,5", "0-10:2", etc.
@@ -2525,13 +2531,14 @@ export class SlurmService {
                     const end = parseInt(rangeMatch[2], 10);
                     globalMin = Math.min(globalMin, start);
                     globalMax = Math.max(globalMax, end);
-                } else {
+                } else if (/^\d+$/.test(component)) {
                     // Single index: "5"
                     const index = parseInt(component, 10);
-                    if (!isNaN(index)) {
-                        globalMin = Math.min(globalMin, index);
-                        globalMax = Math.max(globalMax, index);
-                    }
+                    globalMin = Math.min(globalMin, index);
+                    globalMax = Math.max(globalMax, index);
+                } else {
+                    // Truncated (e.g. "4...") or unrecognized task spec: avoid reporting a misleading bound
+                    return null;
                 }
             }
 
@@ -2943,11 +2950,11 @@ export class SlurmService {
      */
     async holdAllPendingJobs(): Promise<{ success: boolean; message: string }> {
         if (this.isMockMode()) {
-            const pendingJobs = this.getMutableMockJobs().filter(job => job.state === 'PD');
+            const pendingJobs = this.getMutableMockJobs().filter(job => job.state === 'PD' && !isJobHeld(job.pendingReason));
             if (pendingJobs.length === 0) {
                 return { success: true, message: 'No pending jobs to hold.' };
             }
-            const count = countJobs(pendingJobs.map(job => job.jobId));
+            const count = countJobsBestEffort(pendingJobs.map(job => job.jobId));
             pendingJobs.forEach(job => {
                 job.pendingReason = 'JobHeldUser';
             });
@@ -2963,7 +2970,7 @@ export class SlurmService {
             }
 
             const ids = pendingNonHeld.map(job => cleanJobIdForScontrol(job.jobId)).join(' ');
-            const count = countJobs(pendingNonHeld.map(job => job.jobId));
+            const count = countJobsBestEffort(pendingNonHeld.map(job => job.jobId));
             await this.commandRunner(`scontrol hold ${ids}`);
             return { success: true, message: `Successfully held all pending jobs (${count} jobs).` };
         } catch (error) {
@@ -2982,7 +2989,7 @@ export class SlurmService {
             if (heldJobs.length === 0) {
                 return { success: true, message: 'No held jobs to release.' };
             }
-            const count = countJobs(heldJobs.map(job => job.jobId));
+            const count = countJobsBestEffort(heldJobs.map(job => job.jobId));
             heldJobs.forEach(job => {
                 job.pendingReason = 'Priority';
             });
@@ -2998,7 +3005,7 @@ export class SlurmService {
             }
 
             const ids = pendingHeld.map(job => cleanJobIdForScontrol(job.jobId)).join(' ');
-            const count = countJobs(pendingHeld.map(job => job.jobId));
+            const count = countJobsBestEffort(pendingHeld.map(job => job.jobId));
             await this.commandRunner(`scontrol release ${ids}`);
             return { success: true, message: `Successfully released all held jobs (${count} jobs).` };
         } catch (error) {
@@ -3118,20 +3125,116 @@ export function isJobHeld(reason: string | undefined): boolean {
     return reason.includes('Hold') || reason.includes('Held');
 }
 
-/** Remove Slurm's display throttle and expand stepped ranges for scancel. */
-function formatScancelJobId(jobId: string): string {
-    const id = jobId.replace(/%\d+/, '');
-    if (!/^\d+_?\[.*:/.test(id)) {
-        return id;
+/**
+ * Conservative limits well below Linux's MAX_ARG_STRLEN (128 KB) and ARG_MAX,
+ * keeping both local and SSH-forwarded `scancel` commands safe from E2BIG.
+ */
+export const MAX_SCANCEL_ARG_LENGTH = 32_000;
+export const MAX_SCANCEL_COMMAND_LENGTH = 64_000;
+
+/**
+ * Remove Slurm's display throttle and expand stepped ranges into bounded
+ * `scancel`-compatible target strings.
+ */
+export function formatScancelJobIds(
+    jobId: string,
+    maxArgLength: number = MAX_SCANCEL_ARG_LENGTH,
+): string[] {
+    const id = jobId.trim().replace(/%\d+(?=\]$)/, '');
+    const bracketMatch = /^(\d+_?\[)(.*)\]$/.exec(id);
+    if (!bracketMatch) {
+        return [id];
     }
+
+    const [, prefix, taskList] = bracketMatch;
+    if (!taskList.includes(':')) {
+        return [id];
+    }
+
     countJobs([id]);
-    return id.replace(/(\d+)-(\d+):(\d+)/g, (_range, start, end, step) => {
-        const indices: number[] = [];
-        for (let index = Number(start); index <= Number(end); index += Number(step)) {
-            indices.push(index);
+
+    const targets: string[] = [];
+    let currentParts: string[] = [];
+    // Length of `${prefix}${currentParts.join(',')}]`
+    let currentLength = prefix.length + 1;
+
+    const flush = () => {
+        if (currentParts.length > 0) {
+            targets.push(`${prefix}${currentParts.join(',')}]`);
+            currentParts = [];
+            currentLength = prefix.length + 1;
         }
-        return indices.join(',');
-    });
+    };
+
+    const pushToken = (token: string) => {
+        const separator = currentParts.length > 0 ? 1 : 0;
+        if (currentParts.length > 0 && currentLength + separator + token.length > maxArgLength) {
+            flush();
+        }
+        const nextSeparator = currentParts.length > 0 ? 1 : 0;
+        currentParts.push(token);
+        currentLength += nextSeparator + token.length;
+    };
+
+    for (const part of taskList.split(',')) {
+        const stepMatch = /^(\d+)-(\d+):(\d+)$/.exec(part);
+        if (!stepMatch) {
+            pushToken(part);
+            continue;
+        }
+
+        const start = Number(stepMatch[1]);
+        const end = Number(stepMatch[2]);
+        const step = Number(stepMatch[3]);
+        if (step === 1) {
+            pushToken(`${start}-${end}`);
+            continue;
+        }
+
+        for (let index = start; index <= end; index += step) {
+            pushToken(String(index));
+        }
+    }
+
+    flush();
+    return targets;
+}
+
+/**
+ * Pack `scancel` targets into one or more shell commands bounded by
+ * `maxCommandLength`, preserving single-command execution for normal inputs.
+ */
+export function buildScancelCommands(
+    prefix: string,
+    jobIds: readonly string[],
+    maxArgLength: number = MAX_SCANCEL_ARG_LENGTH,
+    maxCommandLength: number = MAX_SCANCEL_COMMAND_LENGTH,
+): string[] {
+    const targets = jobIds.flatMap(jobId => formatScancelJobIds(jobId, maxArgLength));
+    if (targets.length === 0) {
+        return [];
+    }
+
+    const commands: string[] = [];
+    let current = prefix;
+    let countInCurrent = 0;
+
+    for (const target of targets) {
+        const quoted = quoteForShell(target);
+        if (countInCurrent > 0 && current.length + 1 + quoted.length > maxCommandLength) {
+            commands.push(current);
+            current = prefix;
+            countInCurrent = 0;
+        }
+        current += ` ${quoted}`;
+        countInCurrent += 1;
+    }
+
+    if (countInCurrent > 0) {
+        commands.push(current);
+    }
+
+    return commands;
 }
 
 export function cleanJobIdForScontrol(jobId: string): string {

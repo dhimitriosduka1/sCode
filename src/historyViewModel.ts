@@ -1,5 +1,5 @@
 import { getHistoryStateInfo, HistoryJob } from './slurmService';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort, formatDisplayJobId } from './jobCount';
 
 export interface HistoryDateGroup {
     key: string;
@@ -21,7 +21,7 @@ export function groupHistoryJobsByEndDate(jobs: HistoryJob[], now: Date = new Da
 
     return Array.from(groups.entries()).map(([key, groupedJobs]) => ({
         key,
-        label: formatHistoryDateGroupLabel(key, countJobs(groupedJobs.map(job => job.jobId)), now),
+        label: formatHistoryDateGroupLabel(key, countJobsBestEffort(groupedJobs.map(job => job.jobId)), now),
         jobs: groupedJobs,
     }));
 }
@@ -29,7 +29,7 @@ export function groupHistoryJobsByEndDate(jobs: HistoryJob[], now: Date = new Da
 export function formatHistoryJobDescription(job: HistoryJob, now: Date = new Date()): string {
     const stateInfo = getHistoryStateInfo(job.state, job.exitCode);
     const parts = [
-        job.jobId,
+        formatDisplayJobId(job.jobId),
         stateInfo.description,
         `ended ${formatHistoryEndedLabel(job.endTime, now)}`,
         formatElapsedTime(job.elapsed),

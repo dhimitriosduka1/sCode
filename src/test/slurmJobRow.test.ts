@@ -93,6 +93,19 @@ describe('Slurm job row formatting', () => {
     it('leaves the queued time off running rows', () => {
         assert.equal(getSlurmJobRowParts(job({ queuedSeconds: 3275 })).description, '●●●○○○○○ 35%');
     });
+
+    it('abbreviates very long disjoint array IDs so pending details stay visible', () => {
+        const longArrayId = '54206693_[0,2,4,8,10,12,14,16,18,20,22,24,26,28,30%5]';
+        assert.equal(
+            getSlurmJobRowParts(job({
+                jobId: longArrayId,
+                state: 'PD',
+                pendingReason: 'Priority',
+                queuedSeconds: 3275,
+            })).description,
+            '54206693_[0,2,4,8,10,12,14,…%5] • Queued 54m • Waiting on priority • Starts: ~TBD',
+        );
+    });
 });
 
 describe('Slurm job row dependencies', () => {

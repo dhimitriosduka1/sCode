@@ -1,5 +1,5 @@
 import { cleanJobIdForScontrol, extractBaseJobId, SlurmJob } from './slurmService';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort, formatDisplayJobId } from './jobCount';
 
 /**
  * Dependencies between the user's queued jobs, read from the `Dependency`
@@ -115,14 +115,14 @@ const MAX_LISTED_STRANDED_JOBS = 10;
  */
 export function describeStrandedJobs(cancelledName: string, stranded: readonly SlurmJob[]): string {
     const condition = `would never run without "${cancelledName}" finishing successfully`;
-    const count = countJobs(stranded.map(job => job.jobId));
+    const count = countJobsBestEffort(stranded.map(job => job.jobId));
     if (count === 1) {
-        return `"${stranded[0].name}" (${stranded[0].jobId}) ${condition}.`;
+        return `"${stranded[0].name}" (${formatDisplayJobId(stranded[0].jobId)}) ${condition}.`;
     }
-    const listed = stranded.slice(0, MAX_LISTED_STRANDED_JOBS).map((job) => `• ${job.name} (${job.jobId})`);
+    const listed = stranded.slice(0, MAX_LISTED_STRANDED_JOBS).map((job) => `• ${job.name} (${formatDisplayJobId(job.jobId)})`);
     if (stranded.length > MAX_LISTED_STRANDED_JOBS) {
         const remaining = stranded.slice(MAX_LISTED_STRANDED_JOBS);
-        listed.push(`…and ${countJobs(remaining.map(job => job.jobId))} more`);
+        listed.push(`…and ${countJobsBestEffort(remaining.map(job => job.jobId))} more`);
     }
     return `These ${count} pending jobs ${condition}:\n\n${listed.join('\n')}`;
 }

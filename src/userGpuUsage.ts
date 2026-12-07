@@ -1,5 +1,5 @@
 import type { SlurmJob } from './slurmService';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort } from './jobCount';
 
 /** States in which a job holds its GPUs: running, or its nodes being set up. */
 const GPU_HOLDING_STATES = new Set(['R', 'CF']);
@@ -24,7 +24,7 @@ export function summarizeRunningGpus(jobs: Pick<SlurmJob, 'jobId' | 'state' | 'g
         if (!GPU_HOLDING_STATES.has(job.state) || !job.gpuCount) {
             continue;
         }
-        const countedJobs = countJobs([job.jobId]);
+        const countedJobs = countJobsBestEffort([job.jobId]);
         gpuCount += job.gpuCount;
         jobCount += countedJobs;
         const type = job.gpuType || 'GPU';

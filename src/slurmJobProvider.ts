@@ -18,7 +18,7 @@ import { RefreshGate } from './refreshGate';
 import { showRefreshTime } from './leaderboardRefreshTime';
 import { SubmitScriptCache } from './submitScriptCache';
 import { formatGpuTypeBreakdown, summarizeRunningGpus, UserGpuUsage } from './userGpuUsage';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort } from './jobCount';
 
 import { formatTooltipMarkdown, TooltipDetail } from './tooltipMarkdown';
 
@@ -95,7 +95,7 @@ export class StatusCategoryItem extends vscode.TreeItem {
 
         this.iconPath = info.icon;
         this.neverRunJobs = (jobs ?? []).filter((job) => dependencies?.describe(job)?.kind === 'never');
-        this.neverRunJobCount = countJobs(this.neverRunJobs.map(job => job.jobId));
+        this.neverRunJobCount = countJobsBestEffort(this.neverRunJobs.map(job => job.jobId));
         this.description = describeNeverRunCount(this.neverRunJobCount);
         if (category === 'pending' && jobCount > 0) {
             let context = 'statusCategoryPending';
@@ -658,7 +658,7 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
                 const jobsInCat = filteredJobs.filter(job =>
                     info.states.includes(job.state)
                 );
-                const jobCount = countJobs(jobsInCat.map(job => job.jobId));
+                const jobCount = countJobsBestEffort(jobsInCat.map(job => job.jobId));
 
                 if (jobCount > 0) {
                     const item = new StatusCategoryItem(categoryKey, jobCount, jobsInCat, this.cachedDependencies);

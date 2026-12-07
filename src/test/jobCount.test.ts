@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { countJobs } from '../jobCount';
+import { countJobs, countJobsBestEffort, formatDisplayJobId } from '../jobCount';
 
 describe('countJobs', () => {
     it('counts standalone jobs and individual array tasks once each', () => {
@@ -27,5 +27,34 @@ describe('countJobs', () => {
         for (const jobId of ['123_[1-3,...]', '123_[0-10', '123_[3-1]', '123_[0-10:0]', '123_[1,,4]']) {
             assert.throws(() => countJobs([jobId]), RangeError);
         }
+    });
+});
+
+describe('countJobsBestEffort', () => {
+    it('falls back to 1 for truncated or malformed array IDs while accurately counting valid ones', () => {
+        assert.equal(countJobsBestEffort(['123_[1-3,...]', '124_[0-9%2]', '125']), 12);
+        assert.equal(countJobsBestEffort(['123_[0-10']), 1);
+    });
+});
+
+describe('formatDisplayJobId', () => {
+    it('keeps regular and short array job IDs unchanged', () => {
+        assert.equal(formatDisplayJobId('54151862'), '54151862');
+        assert.equal(formatDisplayJobId('54151862_[114-199%20]'), '54151862_[114-199%20]');
+        assert.equal(formatDisplayJobId('54044649_[8,13-14,16-21,25-63]'), '54044649_[8,13-14,16-21,25-63]');
+    });
+
+    it('abbreviates long disjoint array IDs at a comma boundary while keeping the throttle suffix', () => {
+        const longId = '54206693_[0,2,4,8,10,12,14,16,18,20,22,24,26,28,30%5]';
+        const formatted = formatDisplayJobId(longId);
+        assert.equal(formatted, '54206693_[0,2,4,8,10,12,14,…%5]');
+        assert.ok(formatted.length <= 32);
+    });
+
+    it('abbreviates long bracketed array IDs without a throttle suffix', () => {
+        const longId = '54206693_[0,2,4,8,10,12,14,16,18,20,22,24,26,28,30]';
+        const formatted = formatDisplayJobId(longId);
+        assert.equal(formatted, '54206693_[0,2,4,8,10,12,14,16,…]');
+        assert.ok(formatted.length <= 32);
     });
 });

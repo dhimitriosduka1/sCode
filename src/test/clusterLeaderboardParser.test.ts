@@ -511,6 +511,29 @@ describe('parsePartitionUsageOutput', () => {
         assert.equal(cpu.allocatedMemoryMb, 614);
         assert.equal(formatPartitionUsageMemoryBreakdown(cpu), '0.6/2.0 GB allocated, 1.4 GB free');
     });
+
+    it('falls back to 1 for a truncated array job ID instead of blanking partition usage', () => {
+        const sinfoNode = [
+            'g01|gpu|idle|gpu:a100:4',
+            'c01|cpu|idle|(null)',
+        ].join('\n');
+        const scontrol = [
+            scontrolBlock('g01', 0, 'a100'),
+            'NodeName=c01 RealMemory=1024 AllocMem=0',
+        ].join('\n');
+        const squeue = [
+            'gpu|PD|123_[1,3,5,...]',
+            'gpu|PD|124_[0-4]',
+            'cpu|PD|125_[0-2]',
+        ].join('\n');
+
+        const result = parsePartitionUsageOutput(sinfoNode, scontrol, squeue);
+
+        assert.equal(result.entries.length, 1);
+        assert.equal(result.entries[0].pendingJobs, 6);
+        assert.equal(result.pendingGpuJobs, 6);
+        assert.equal(result.pendingCpuJobs, 3);
+    });
 });
 
 describe('getNodeIdleGpusByType', () => {

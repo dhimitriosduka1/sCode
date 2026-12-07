@@ -235,6 +235,13 @@ describe('SlurmService mock mode', () => {
         assert.equal(holdAllResult.success, true);
         assert.match(holdAllResult.message, /Successfully held all pending jobs \(13 jobs\)/);
 
+        // Holding again when all pending jobs are already held reports nothing to hold
+        const secondHoldAllResult = await service.holdAllPendingJobs();
+        assert.deepEqual(secondHoldAllResult, {
+            success: true,
+            message: 'No pending jobs to hold.',
+        });
+
         jobs = await service.getJobs();
         pending = jobs.filter(j => j.state === 'PD');
         assert.equal(pending.length, 7);

@@ -12,6 +12,7 @@ import {
 } from './slurmService';
 
 import type { DependencyStatus } from './jobDependencies';
+import { formatDisplayJobId } from './jobCount';
 
 export interface SlurmJobRowParts {
     label: string;
@@ -59,7 +60,7 @@ export function describeNeverRunCount(count: number): string | undefined {
 }
 
 function createStandardJobDescription(job: SlurmJob, dependency: DependencyStatus | undefined): string {
-    const parts: string[] = [job.jobId];
+    const parts: string[] = [formatDisplayJobId(job.jobId)];
 
     // First, so it lines up across the pending rows
     if (job.state === 'PD' && job.queuedSeconds !== undefined) {

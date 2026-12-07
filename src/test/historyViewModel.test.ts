@@ -82,6 +82,20 @@ describe('history view model', () => {
         );
     });
 
+    it('abbreviates very long disjoint array IDs so history state and end time stay visible', () => {
+        const now = new Date('2026-04-28T14:00:00');
+        const longArrayId = '54206693_[0,2,4,8,10,12,14,16,18,20,22,24,26,28,30%5]';
+        assert.equal(
+            formatHistoryJobDescription(historyJob({
+                jobId: longArrayId,
+                state: 'CANCELLED by 24740',
+                exitCode: 0,
+                elapsed: '00:00:00',
+            }), now),
+            '54206693_[0,2,4,8,10,12,14,…%5] • Cancelled • ended 11:32 • 0s'
+        );
+    });
+
     it('normalizes history day ranges', () => {
         assert.equal(normalizeHistoryDays(0), 1);
         assert.equal(normalizeHistoryDays(7.8), 7);

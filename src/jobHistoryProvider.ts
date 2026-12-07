@@ -5,7 +5,7 @@ import { showRefreshTime } from './leaderboardRefreshTime';
 import { SubmitScriptItem } from './slurmJobProvider';
 import { SubmitScriptCache } from './submitScriptCache';
 import { RefreshGate } from './refreshGate';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort } from './jobCount';
 import {
     formatHistoryElapsed,
     formatHistoryJobDescription,
@@ -290,7 +290,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
             if (this.view) {
                 // Only while searching, so a filtered list isn't taken for the whole history
                 this.view.message = this.hasFetchedJobs && this.searchFilter
-                    ? formatHistorySearchMessage(this.searchFilter, this.filteredJobCount, countJobs(this.cachedJobs.map(job => job.jobId)))
+                    ? formatHistorySearchMessage(this.searchFilter, this.filteredJobCount, countJobsBestEffort(this.cachedJobs.map(job => job.jobId)))
                     : undefined;
             }
             return items;
@@ -324,7 +324,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
             }
 
             this.filteredRowCount = filteredJobs.length;
-            this.filteredJobCount = countJobs(filteredJobs.map(job => job.jobId));
+            this.filteredJobCount = countJobsBestEffort(filteredJobs.map(job => job.jobId));
             const items: vscode.TreeItem[] = [];
 
             if (this.cachedJobs.length === 0) {

@@ -1,5 +1,5 @@
 import { extractBaseJobId, FairShareEntry, JobPriorityFactors, SlurmJob } from './slurmService';
-import { countJobs } from './jobCount';
+import { countJobsBestEffort } from './jobCount';
 import { formatTooltipMarkdown, TooltipDetail } from './tooltipMarkdown';
 
 /** A user's fair share in one of their accounts. */
@@ -102,7 +102,7 @@ export function rankJobAccounts(jobs: readonly Pick<SlurmJob, 'account' | 'jobId
     const counts = new Map<string, number>();
     for (const { account, jobId } of jobs) {
         if (account) {
-            counts.set(account, (counts.get(account) ?? 0) + countJobs([jobId]));
+            counts.set(account, (counts.get(account) ?? 0) + countJobsBestEffort([jobId]));
         }
     }
     return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([account]) => account);
