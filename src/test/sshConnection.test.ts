@@ -4,9 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
+    assertSshControlMasterSupported,
     buildControlArgs,
     buildMasterArgs,
     buildRemoteCommand,
+    buildRemoteHomeCommand,
     buildRunArgs,
     createSshCommandRunner,
     ensurePrivateSocketDir,
@@ -14,11 +16,14 @@ import {
     getMasterPid,
     getSocketPath,
     isMasterRunning,
+    parseRemoteHomeOutput,
     parseSshConfigUser,
     probeSocket,
+    readRemoteHome,
     removeStaleSocket,
     resolveSshUser,
     SshTarget,
+    wrapPosixShellCommand,
 } from '../sshConnection';
 import { quoteForShell } from '../shellQuote';
 import * as net from 'net';
@@ -38,9 +43,12 @@ describe('quoteForShell', () => {
 });
 
 describe('buildRemoteCommand', () => {
-    it('runs from the quoted folder when given one, leaving the command to the shell', () => {
-        assert.equal(buildRemoteCommand('squeue -u $USER'), 'squeue -u $USER');
-        assert.equal(buildRemoteCommand('sbatch "train.sh"', "/scratch/ada's runs"), `cd '/scratch/ada'\\''s runs' && sbatch "train.sh"`);
+    it('wraps commands in POSIX sh -c and runs from the quoted folder when given one', () => {
+        assert.equal(buildRemoteCommand('squeue -u $USER'), wrapPosixShellCommand('squeue -u $USER'));
+        assert.equal(
+            buildRemoteCommand('sbatch "train.sh"', "/scratch/ada's runs"),
+            wrapPosixShellCommand(`cd '/scratch/ada'\\''s runs' && sbatch "train.sh"`),
+        );
     });
 });
 
@@ -116,7 +124,7 @@ describe('createSshCommandRunner', () => {
 
         assert.deepEqual(result, { stdout: 'Submitted batch job 7\n', stderr: '' });
         assert.equal(calls[0].file, 'ssh');
-        assert.equal(calls[0].args[calls[0].args.length - 1], `cd '/scratch/ada' && sbatch "train.sh"`);
+        assert.equal(calls[0].args[calls[0].args.length - 1], buildRemoteCommand('sbatch "train.sh"', '/scratch/ada'));
         assert.deepEqual(calls[0].options, { maxBuffer: 1024, timeout: undefined });
     });
 
@@ -254,5 +262,28 @@ describe('resolveSshUser', () => {
             throw new Error('Bad configuration option');
         }), undefined);
         assert.equal(parseSshConfigUser('host galvani\nport 22\n'), undefined);
+    });
+});
+
+describe('assertSshControlMasterSupported', () => {
+    it('allows Linux and macOS and refuses Windows with a clear message', () => {
+        assert.doesNotThrow(() => assertSshControlMasterSupported('linux'));
+        assert.doesNotThrow(() => assertSshControlMasterSupported('darwin'));
+        assert.throws(() => assertSshControlMasterSupported('win32'), /not Windows/);
+    });
+});
+
+describe('readRemoteHome', () => {
+    it('extracts $HOME even when remote shell startup prints extra output', async () => {
+        assert.equal(parseRemoteHomeOutput('Loading default modules...\n__SCODE_HOME__=/home/ada\nDone.\n'), '/home/ada');
+        assert.equal(parseRemoteHomeOutput('Welcome to cluster\n'), undefined);
+
+        const calls: string[][] = [];
+        const home = await readRemoteHome(TARGET, async (_file, args) => {
+            calls.push(args);
+            return { stdout: 'Banner\n__SCODE_HOME__=/u/ada\n', stderr: '' };
+        });
+        assert.equal(home, '/u/ada');
+        assert.equal(calls[0][calls[0].length - 1], buildRemoteHomeCommand());
     });
 });

@@ -37,11 +37,11 @@ SLURM Cluster Manager brings your cluster workflow into the editor. Follow runni
 - **Catch GPU mismatches early.** Get warnings when a requested GPU type is unavailable in the selected partitions.
 - **Understand your priority.** Inspect your fair share and the priority components of pending jobs.
 - **Manage jobs from the sidebar.** Cancel, hold, release, update dependencies, and adjust job array concurrency.
-- **Work from a computer without Slurm.** Connect to a cluster over SSH from the sidebar when your computer shares the cluster’s file systems.
+- **Work from a computer without Slurm.** Connect to a cluster over SSH directly from the sidebar—for full submission on workstations sharing the cluster’s file systems, or for monitoring, job management, and read-only logs from any Linux or macOS machine.
 
 ## Getting started
 
-1. **Connect to your cluster.** Use [Remote - SSH](https://code.visualstudio.com/docs/remote/ssh) in VS Code to connect to your cluster’s node, then open the folder containing your job scripts. If your computer mounts the cluster’s file systems at the same paths, you can instead install the extension there and connect from the sidebar; see [Connecting over SSH](#connecting-over-ssh).
+1. **Connect to your cluster.** Use [Remote - SSH](https://code.visualstudio.com/docs/remote/ssh) in VS Code to connect to your cluster’s node, then open the folder containing your job scripts. You can also install the extension locally on a Linux or macOS computer and connect over SSH from the sidebar; see [Connecting over SSH](#connecting-over-ssh).
 
 2. **Install the extension on the cluster.** In the connected VS Code window, open **Extensions**, search for **SLURM Cluster Manager**, and install it on the **SSH host**. You can also find it on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=DhimitriosDuka.slurm-cluster-manager) or [Open VSX](https://open-vsx.org/extension/DhimitriosDuka/slurm-cluster-manager).
 
@@ -53,14 +53,14 @@ SLURM Cluster Manager brings your cluster workflow into the editor. Follow runni
 
 ## Connecting over SSH
 
-For clusters whose login nodes can’t host the VS Code server, run VS Code on a computer that mounts the cluster’s file systems at the same paths, such as a workstation sharing your cluster home and scratch, and let the extension run Slurm over SSH.
+For clusters whose login nodes can’t host the VS Code server—or when you want to monitor jobs and inspect logs directly from your own machine—let the extension run Slurm over SSH.
 
-When Slurm isn’t installed where VS Code runs, the sidebar shows **Slurm Not Available** with the hosts from your `~/.ssh/config`, grouped by site. Click a host to connect; every view then shows that cluster. The status bar shows the connected host; click it to disconnect.
+When Slurm isn’t installed where VS Code runs, the sidebar shows **Slurm Not Available** with the hosts from your `~/.ssh/config`, grouped by site. Use the gear icon in the view toolbar, the welcome view button, a host’s right-click menu, or **SLURM: Open SSH Config** to open `~/.ssh/config` directly (if it doesn’t exist yet, the extension creates `~/.ssh` and `~/.ssh/config` with safe permissions and a starter template, and refreshes the host list automatically when you save). Click a host to connect; every view then shows that cluster. The status bar shows the connected host; click it to disconnect.
 
-- **Same files on both sides.** Connecting writes a small file into your cluster home folder from this computer, checks that the cluster sees it, and removes it. If the cluster doesn’t see it, the extension doesn’t connect and says why. Scripts in your workspace submit as they would on a login node.
+- **Shared vs. non-shared file systems.** Connecting checks whether your cluster home folder or open workspace folder is mounted at the same path on this computer. When it is, scripts in your workspace submit as they would on a login node and submit scripts open editable from disk. When it isn’t, the extension still connects for monitoring, job actions (cancel, hold, release, dependencies, array throttle), partition usage, and read-only logs and submit scripts over SSH, while hiding local script submission.
 - **Your SSH setup.** Signing in uses the system’s OpenSSH, so keys, the agent, `~/.ssh/config` and jump hosts work as in a terminal. When a password, 2FA code or new host key is needed, a terminal opens for it; what you type never passes through the extension. One connection per host is shared by every command.
 - **Staying connected.** A workspace reconnects to its cluster when its window reloads or reopens. The connection stays open for 2 hours after the last window using it closes, so a reload needs no new sign-in. If signing in needs you again, the host list says so, and clicking the host signs in. Disconnecting from the status bar closes the connection at once.
-- **Logs from the cluster.** stdout and stderr open read-only over the same connection and update while the job writes to them. Logs over 10 MB show their last 10 MB.
+- **Logs from the cluster.** stdout, stderr, and (without a shared file system) submit scripts open read-only over the same connection and update while the job writes to them. Logs over 10 MB show their last 10 MB.
 
 Connecting relies on OpenSSH connection sharing (`ControlMaster`), available on Linux and macOS but not Windows.
 
@@ -187,7 +187,7 @@ Commands that change cluster state—such as `sbatch`, `scancel`, and `scontrol 
 ## Requirements
 
 - **VS Code 1.85 or newer**, or a compatible editor that supports extensions from Open VSX.
-- **Slurm commands available to the extension host**, or a cluster reachable over SSH from a Linux or macOS computer that shares its file systems at the same paths (see [Connecting over SSH](#connecting-over-ssh)). With Remote - SSH, install the extension on the remote host.
+- **Slurm commands available to the extension host**, or a cluster reachable over SSH from a Linux or macOS computer (see [Connecting over SSH](#connecting-over-ssh)). With Remote - SSH, install the extension on the remote host.
 
 | Commands | Used for |
 | --- | --- |
@@ -203,11 +203,11 @@ GPU Partition Usage requires GPUs to be configured as Slurm **GRES**, as reporte
 
 **The sidebar shows “Slurm Not Available.”**
 
-`squeue` was not found on the host running the extension. Check that it works there. With Remote - SSH, confirm that the Extensions view lists the extension under **SSH: your-host**. If Slurm was added to your environment after VS Code started, reload the remote window. On a computer that shares the cluster’s file systems, connect to a host from the panel instead.
+`squeue` was not found on the host running the extension. Check that it works there. With Remote - SSH, confirm that the Extensions view lists the extension under **SSH: your-host**. If Slurm was added to your environment after VS Code started, reload the remote window. On Linux or macOS without local Slurm, click a host from the panel (or use **Open SSH Config** to add one) to connect over SSH.
 
-**Connecting stops with “this computer does not share its file system.”**
+**Script submission is disabled when connected over SSH.**
 
-Connecting over SSH works only where your cluster home folder is mounted at the same path as on the cluster. The message says what failed, for example that the folder is missing here, can’t be written to, or that a file written to it doesn’t show up on the cluster.
+Submitting a local file with `sbatch` requires that your cluster home folder or open workspace folder is mounted at the same path on both machines. Without a shared file system, monitoring, job actions, and read-only logs and submit scripts remain available over SSH, while local script submission is hidden.
 
 **No fair share or priority details appear.**
 

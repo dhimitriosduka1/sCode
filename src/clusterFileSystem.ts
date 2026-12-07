@@ -1,13 +1,15 @@
 import * as vscode from 'vscode';
 import { ClusterConnection, NotConnectedError } from './clusterConnection';
-import { RemoteFileError } from './sshConnection';
+import { RemoteFileError, RemoteFileStat } from './sshConnection';
 import {
+    computeDisplayedRemoteLogSize,
     formatLogTruncationNotice,
     hasLogChanged,
     isLogCheckDue,
     LOG_CHECK_INTERVAL_MS,
     LogVersion,
     MAX_REMOTE_LOG_BYTES,
+    RecentStatCache,
 } from './clusterLogs';
 
 /** Files on the connected cluster: `slurm-cluster://<host alias>/<absolute path>`. */
@@ -18,6 +20,8 @@ export function clusterFileUri(alias: string, filePath: string): vscode.Uri {
 }
 
 const READ_ONLY = 'Files on the cluster open read-only.';
+/** Reuse a stat fetched moments earlier across open -> stat -> readFile to avoid redundant SSH round trips. */
+const RECENT_STAT_TTL_MS = 2_000;
 
 /**
  * Serves files on the connected cluster to editors, read-only, over the same
@@ -32,6 +36,8 @@ export class ClusterFileSystemProvider implements vscode.FileSystemProvider {
 
     /** Size and time of each file as last read, by URI. */
     private readonly readVersions = new Map<string, LogVersion>();
+    /** Short-lived remote stat cache bridging preflight/poll -> stat -> readFile. */
+    private readonly recentStats = new RecentStatCache<RemoteFileStat>(RECENT_STAT_TTL_MS);
     private checkTimer?: NodeJS.Timeout;
     private checking = false;
     private checkRound = 0;
@@ -55,12 +61,33 @@ export class ClusterFileSystemProvider implements vscode.FileSystemProvider {
                 this.scheduleCheck(0);
             }
         });
+        // Reload restored log tabs right away once an auto-reconnect completes
+        const onConnection = this.connection.onDidChange((state) => {
+            if (state.kind === 'connected') {
+                this.recentStats.clear();
+                this.scheduleCheck(0);
+            }
+        });
         this.scheduleCheck();
         return new vscode.Disposable(() => {
             onTabs.dispose();
             onFocus.dispose();
+            onConnection.dispose();
             this.stopChecks();
         });
+    }
+
+    /** Stats a remote file before opening and caches the result briefly so stat/readFile reuse it. */
+    async preflightStat(uri: vscode.Uri): Promise<RemoteFileStat> {
+        const stat = await this.connection.statFile(uri.authority, uri.path);
+        this.recentStats.set(uri.toString(), stat);
+        return stat;
+    }
+
+    /** Whether this cluster URI is currently open in any editor tab. */
+    isOpen(uri: vscode.Uri): boolean {
+        const key = uri.toString();
+        return this.getOpenLogUris().some((openUri) => openUri.toString() === key);
     }
 
     /** Makes an open editor re-read the file, e.g. a log that grew since it opened. */
@@ -74,28 +101,41 @@ export class ClusterFileSystemProvider implements vscode.FileSystemProvider {
     }
 
     async stat(uri: vscode.Uri): Promise<vscode.FileStat> {
-        const stat = await this.call(uri, () => this.connection.statFile(uri.authority, uri.path));
+        const stat = await this.getRemoteStat(uri);
         return {
             type: stat.type === 'directory' ? vscode.FileType.Directory : vscode.FileType.File,
             ctime: stat.mtimeMs,
             mtime: stat.mtimeMs,
             // What readFile returns, so the editor never takes a huge log for too large to open
-            size: Math.min(stat.size, MAX_REMOTE_LOG_BYTES),
+            size: computeDisplayedRemoteLogSize(stat.size),
             permissions: vscode.FilePermission.Readonly,
         };
     }
 
     async readFile(uri: vscode.Uri): Promise<Uint8Array> {
-        const stat = await this.call(uri, () => this.connection.statFile(uri.authority, uri.path));
+        const key = uri.toString();
+        const stat = this.recentStats.consume(key)
+            ?? await this.call(uri, () => this.connection.statFile(uri.authority, uri.path));
         if (stat.type === 'directory') {
             throw vscode.FileSystemError.FileIsADirectory(uri);
         }
         const content = await this.call(uri, () => this.connection.readFileTail(uri.authority, uri.path, MAX_REMOTE_LOG_BYTES));
-        this.readVersions.set(uri.toString(), { size: stat.size, mtimeMs: stat.mtimeMs });
+        this.readVersions.set(key, { size: stat.size, mtimeMs: stat.mtimeMs });
         if (stat.size <= MAX_REMOTE_LOG_BYTES) {
             return content;
         }
         return Buffer.concat([Buffer.from(formatLogTruncationNotice(stat.size)), content]);
+    }
+
+    private async getRemoteStat(uri: vscode.Uri): Promise<RemoteFileStat> {
+        const key = uri.toString();
+        const cached = this.recentStats.get(key);
+        if (cached) {
+            return cached;
+        }
+        const stat = await this.call(uri, () => this.connection.statFile(uri.authority, uri.path));
+        this.recentStats.set(key, stat);
+        return stat;
     }
 
     readDirectory(): [string, vscode.FileType][] {
@@ -149,6 +189,7 @@ export class ClusterFileSystemProvider implements vscode.FileSystemProvider {
                 this.readVersions.delete(key);
             }
         }
+        this.recentStats.prune(open);
     }
 
     /** Queues the next check, unless one is queued or running, or no log is open. */
@@ -203,6 +244,7 @@ export class ClusterFileSystemProvider implements vscode.FileSystemProvider {
                 }
                 // Until the editor reads it again, so the next round doesn't fire twice
                 this.readVersions.set(key, { size: stat.size, mtimeMs: stat.mtimeMs });
+                this.recentStats.set(key, stat);
                 changed.push({ type: vscode.FileChangeType.Changed, uri });
             });
             if (changed.length > 0 && !this.disposed) {

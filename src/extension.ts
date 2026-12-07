@@ -30,6 +30,7 @@ import {
 } from './sshConfigHosts';
 import { ClusterConnection, ClusterConnectionState } from './clusterConnection';
 import { CLUSTER_FILE_SCHEME, clusterFileUri, ClusterFileSystemProvider } from './clusterFileSystem';
+import { resolveRemoteClusterPath } from './clusterLogs';
 import { RemoteFileError } from './sshConnection';
 import { SshHostsProvider } from './sshHostsProvider';
 import { describeStrandedJobs, readCancelTarget } from './jobDependencies';
@@ -286,28 +287,38 @@ async function openClusterLogFile(
     filePath: string,
     options?: { viewColumn?: vscode.ViewColumn; preserveFocus?: boolean },
 ): Promise<boolean> {
-    const remotePath = normalizeOpenableFilePath(filePath, undefined, connection.getAccount());
-    if (!remotePath) {
+    const account = connection.getAccount();
+    const normalizedPath = normalizeOpenableFilePath(filePath, undefined, account);
+    if (!normalizedPath) {
         vscode.window.showWarningMessage('File path not available');
         return false;
     }
-    if (hasUnresolvedSlurmPathPlaceholders(remotePath) || remotePath.includes('PENDING_NODE')) {
+    if (hasUnresolvedSlurmPathPlaceholders(normalizedPath) || normalizedPath.includes('PENDING_NODE')) {
         vscode.window.showWarningMessage(
-            `Output path is not fully resolved yet: ${remotePath}. Refresh after the job starts or finishes.`
+            `Output path is not fully resolved yet: ${normalizedPath}. Refresh after the job starts or finishes.`
+        );
+        return false;
+    }
+    const remotePath = resolveRemoteClusterPath(normalizedPath, account.homeDir);
+    if (!remotePath) {
+        vscode.window.showWarningMessage(
+            `Output path is relative and cannot be opened on ${alias}: ${normalizedPath}`
         );
         return false;
     }
 
     try {
-        const stat = await connection.statFile(alias, remotePath);
+        const uri = clusterFileUri(alias, remotePath);
+        const stat = await fileSystem.preflightStat(uri);
         if (stat.type === 'directory') {
             vscode.window.showWarningMessage(`Output path is a directory, not a file: ${remotePath}`);
             return false;
         }
 
-        const uri = clusterFileUri(alias, remotePath);
-        // An editor showing this log already re-reads it, so a running job's log is current
-        fileSystem.refresh(uri);
+        // Only fire refresh if a tab already displays this URI; a new open reads via stat/readFile
+        if (fileSystem.isOpen(uri)) {
+            fileSystem.refresh(uri);
+        }
         const doc = await vscode.workspace.openTextDocument(uri);
         const preview = vscode.workspace.getConfiguration('slurmClusterManager').get<boolean>('openLogFileInPreview', true);
         await vscode.window.showTextDocument(doc, {
@@ -423,11 +434,17 @@ export function activate(context: vscode.ExtensionContext) {
         if (!available) {
             slurmStatusView.title = 'Slurm Not Available';
         }
-        const setStatus = () => vscode.commands.executeCommand(
-            'setContext',
-            'slurmClusterManager.slurmStatus',
-            available ? 'available' : 'unavailable',
-        );
+        const setStatus = async () => {
+            const canSubmit = isMockModeEnabled() || (available && clusterConnection.hasSharedFileSystem());
+            await Promise.all([
+                vscode.commands.executeCommand(
+                    'setContext',
+                    'slurmClusterManager.slurmStatus',
+                    available ? 'available' : 'unavailable',
+                ),
+                vscode.commands.executeCommand('setContext', 'slurmClusterManager.canSubmit', canSubmit),
+            ]);
+        };
         if (available) {
             // Clicking a host focused the host list, which is about to go; without
             // this nothing would have focus, so the editor would show no cursor
@@ -548,7 +565,9 @@ export function activate(context: vscode.ExtensionContext) {
             clusterStatusBarItem.command = 'slurmCluster.disconnect';
         } else {
             clusterStatusBarItem.text = `$(remote) ${connection.host.alias}`;
-            clusterStatusBarItem.tooltip = `Slurm commands run on ${target} over SSH. Click to disconnect.`;
+            clusterStatusBarItem.tooltip = connection.sharedFileSystem
+                ? `Slurm commands run on ${target} over SSH. Click to disconnect.`
+                : `Slurm commands run on ${target} over SSH (no shared file system — files open read-only, script submission disabled). Click to disconnect.`;
             clusterStatusBarItem.command = 'slurmCluster.disconnect';
         }
         clusterStatusBarItem.show();
@@ -668,7 +687,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Detect SLURM scripts and set context key for editor title button
     function updateSlurmScriptContext(editor?: vscode.TextEditor) {
-        if (!editor) {
+        if (!editor || editor.document.uri.scheme !== 'file') {
             vscode.commands.executeCommand('setContext', 'slurmJobs.isSlurmScript', false);
             return;
         }
@@ -1457,8 +1476,23 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
+    function ensureCanSubmitLocalScript(): boolean {
+        if (isMockModeEnabled() || clusterConnection.hasSharedFileSystem()) {
+            return true;
+        }
+        const state = clusterConnection.getState();
+        const hostName = state.kind === 'connected' ? state.host.alias : 'the cluster';
+        vscode.window.showWarningMessage(
+            `Submitting local scripts is unavailable because this computer does not share a file system with ${hostName}.`,
+        );
+        return false;
+    }
+
     // Register submit job command (submits immediately)
     const submitJobCommand = vscode.commands.registerCommand('slurmJobs.submitJob', async () => {
+        if (!ensureCanSubmitLocalScript()) {
+            return;
+        }
         // Check if workspace is open
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (!workspaceFolder) {
@@ -1537,6 +1571,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Register submit job with dependency command
     const submitJobWithDependencyCommand = vscode.commands.registerCommand('slurmJobs.submitJobWithDependency', async () => {
+        if (!ensureCanSubmitLocalScript()) {
+            return;
+        }
         // Check if workspace is open
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (!workspaceFolder) {
@@ -1621,6 +1658,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Register submit current file command (for CodeLens, submits immediately)
     const submitCurrentFileCommand = vscode.commands.registerCommand('slurmJobs.submitCurrentFile', async (uri?: vscode.Uri) => {
+        if (!ensureCanSubmitLocalScript()) {
+            return;
+        }
         const fileUri = uri || vscode.window.activeTextEditor?.document.uri;
         if (!fileUri) {
             vscode.window.showWarningMessage('No file open to submit.');
@@ -1641,6 +1681,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Register submit current file with dependency command
     const submitCurrentFileWithDependencyCommand = vscode.commands.registerCommand('slurmJobs.submitCurrentFileWithDependency', async (uri?: vscode.Uri) => {
+        if (!ensureCanSubmitLocalScript()) {
+            return;
+        }
         const fileUri = uri || vscode.window.activeTextEditor?.document.uri;
         if (!fileUri) {
             vscode.window.showWarningMessage('No file open to submit.');

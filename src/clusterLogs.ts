@@ -1,3 +1,5 @@
+import * as path from 'path';
+
 /**
  * How much of a log on the cluster is fetched: its last 10 MB, which is where
  * a job's outcome is, and little enough to arrive in seconds over SSH even when
@@ -19,6 +21,29 @@ export function formatByteSize(bytes: number): string {
 /** The line above a log that only its end is shown of. */
 export function formatLogTruncationNotice(totalBytes: number, shownBytes: number = MAX_REMOTE_LOG_BYTES): string {
     return `[Showing the last ${formatByteSize(shownBytes)} of this ${formatByteSize(totalBytes)} log.]\n\n`;
+}
+
+/** Size of the bytes `readFile` returns for a remote log of `totalBytes`. */
+export function computeDisplayedRemoteLogSize(totalBytes: number, maxBytes: number = MAX_REMOTE_LOG_BYTES): number {
+    return totalBytes <= maxBytes
+        ? totalBytes
+        : maxBytes + Buffer.byteLength(formatLogTruncationNotice(totalBytes, maxBytes));
+}
+
+/**
+ * Ensures a remote cluster path is absolute before placing it into a
+ * `slurm-cluster://<alias>/<path>` URI (VS Code rejects relative paths when a
+ * URI has an authority). Resolves relative paths against remote `homeDir` when
+ * known; returns undefined otherwise.
+ */
+export function resolveRemoteClusterPath(normalizedPath: string, homeDir?: string): string | undefined {
+    if (normalizedPath.startsWith('/')) {
+        return normalizedPath;
+    }
+    if (homeDir && homeDir.startsWith('/')) {
+        return path.posix.resolve(homeDir, normalizedPath);
+    }
+    return undefined;
 }
 
 /** How often logs open in editors are checked for new output. */
@@ -44,4 +69,56 @@ export function isLogCheckDue(read: LogVersion | undefined, round: number): bool
 /** Whether an open log should be read again: it changed, or it was never read (e.g. opened before connecting). */
 export function hasLogChanged(read: LogVersion | undefined, now: LogVersion): boolean {
     return !read || read.size !== now.size || read.mtimeMs !== now.mtimeMs;
+}
+
+/**
+ * Short-lived key-value cache for remote file stats so a single open or poll
+ * cycle (`preflightStat` → `stat` → `readFile`) reuses one SSH `stat` call.
+ */
+export class RecentStatCache<T> {
+    private readonly entries = new Map<string, { value: T; fetchedAt: number }>();
+
+    constructor(
+        private readonly ttlMs: number,
+        private readonly now: () => number = () => Date.now(),
+    ) {}
+
+    set(key: string, value: T): void {
+        this.entries.set(key, { value, fetchedAt: this.now() });
+    }
+
+    get(key: string): T | undefined {
+        const entry = this.entries.get(key);
+        if (!entry) {
+            return undefined;
+        }
+        if (this.now() - entry.fetchedAt >= this.ttlMs) {
+            this.entries.delete(key);
+            return undefined;
+        }
+        return entry.value;
+    }
+
+    /** Returns the cached entry if still fresh and removes it so the next cycle re-stats. */
+    consume(key: string): T | undefined {
+        const value = this.get(key);
+        this.entries.delete(key);
+        return value;
+    }
+
+    delete(key: string): void {
+        this.entries.delete(key);
+    }
+
+    clear(): void {
+        this.entries.clear();
+    }
+
+    prune(keepKeys: ReadonlySet<string>): void {
+        for (const key of this.entries.keys()) {
+            if (!keepKeys.has(key)) {
+                this.entries.delete(key);
+            }
+        }
+    }
 }

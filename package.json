@@ -340,17 +340,33 @@
         {
           "command": "slurmCluster.disconnect",
           "when": "slurmClusterManager.connection == connected"
+        },
+        {
+          "command": "slurmJobs.submitJob",
+          "when": "slurmClusterManager.canSubmit"
+        },
+        {
+          "command": "slurmJobs.submitJobWithDependency",
+          "when": "slurmClusterManager.canSubmit"
+        },
+        {
+          "command": "slurmJobs.submitCurrentFile",
+          "when": "slurmClusterManager.canSubmit"
+        },
+        {
+          "command": "slurmJobs.submitCurrentFileWithDependency",
+          "when": "slurmClusterManager.canSubmit"
         }
       ],
       "editor/title": [
         {
           "command": "slurmJobs.submitCurrentFile",
-          "when": "slurmJobs.isSlurmScript",
+          "when": "slurmJobs.isSlurmScript && slurmClusterManager.canSubmit",
           "group": "navigation@1"
         },
         {
           "command": "slurmJobs.submitCurrentFileWithDependency",
-          "when": "slurmJobs.isSlurmScript",
+          "when": "slurmJobs.isSlurmScript && slurmClusterManager.canSubmit",
           "group": "navigation@2"
         }
       ],

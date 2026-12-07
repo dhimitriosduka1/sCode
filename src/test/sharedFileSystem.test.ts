@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { buildStatCommand, checkSharedFolder, ExecFileRunner } from '../sshConnection';
+import { SlurmService } from '../slurmService';
 import { SubmitScriptCache } from '../submitScriptCache';
 
 const TARGET = { alias: 'raven', socketPath: '/tmp/scode-ssh-501/0123456789abcdef' };
@@ -21,7 +22,7 @@ function withFolder(test: (folder: string) => Promise<void>) {
 
 /** The probe path in the command the check sends to the cluster. */
 function probeIn(args: string[]): string {
-    return args[args.length - 1].match(/^stat -L -c '[^']+' -- '([^']+)'/)![1];
+    return args[args.length - 1].match(/-- '\\''([^']+)'\\''/)![1];
 }
 
 /** A cluster that sees this computer's files, as with a shared file system. */
@@ -69,6 +70,34 @@ describe('checking the file system is shared', () => {
         assert.equal(dropped.shared, false);
         assert.deepEqual(fs.readdirSync(folder), []);
     }));
+
+    it('checks remote directory existence before touching local workspace folders when checkRemoteFirst is set', withFolder(async (folder) => {
+        // Make the folder read-only so any local write attempt would fail visibly
+        let statCalls = 0;
+        const missingRemotely = await checkSharedFolder(TARGET, folder, async () => {
+            statCalls++;
+            throw Object.assign(new Error('failed'), { code: 1, stderr: `stat: cannot stat '${folder}': No such file or directory` });
+        }, { checkRemoteFirst: true });
+
+        assert.deepEqual(missingRemotely, { shared: false, reason: `${folder} does not exist on raven` });
+        assert.equal(statCalls, 1);
+        assert.deepEqual(fs.readdirSync(folder), []);
+
+        // When the same path DOES exist remotely as a directory, the probe runs and succeeds
+        let sawDirCheck = false;
+        const sharedWorkspace = await checkSharedFolder(TARGET, folder, async (file, args, options) => {
+            const queried = probeIn(args);
+            if (queried === folder) {
+                sawDirCheck = true;
+                return { stdout: '4096 1730720000 directory\n', stderr: '' };
+            }
+            return sharing(file, args, options);
+        }, { checkRemoteFirst: true });
+
+        assert.equal(sawDirCheck, true);
+        assert.deepEqual(sharedWorkspace, { shared: true });
+        assert.deepEqual(fs.readdirSync(folder), []);
+    }));
 });
 
 describe('submit script cache on a cluster', () => {
@@ -96,4 +125,34 @@ describe('submit script cache on a cluster', () => {
         // A job with the same ID on this machine is a different job
         assert.equal(cache.has('4242'), false);
     }));
+
+    it('skips local submit script caching when connected without a shared file system', async () => {
+        let cachedCalls = 0;
+        const fakeScriptCache = {
+            cacheScript: async () => {
+                cachedCalls++;
+                return undefined;
+            },
+        } as any;
+        const service = new SlurmService(
+            undefined,
+            fakeScriptCache,
+            async (command) => {
+                if (command.includes('--format="%i|')) {
+                    return { stdout: '100|train|R|0:10|gpu|node1|1:00:00|N/A|None|lab\n', stderr: '' };
+                }
+                if (command.includes('JobArrayID:|')) {
+                    return { stdout: '100|/remote/out|/remote/err|/remote/train.sh|/remote|cpu=1|N/A|N/A|N/A|N/A|0|\n', stderr: '' };
+                }
+                return { stdout: '', stderr: '' };
+            },
+            () => false,
+            () => ({ username: 'ada', homeDir: '/home/ada', cluster: 'raven', sharedFileSystem: false }),
+        );
+
+        const jobs = await service.getJobs();
+        assert.equal(jobs.length, 1);
+        assert.equal(jobs[0].submitScript, '/remote/train.sh');
+        assert.equal(cachedCalls, 0);
+    });
 });

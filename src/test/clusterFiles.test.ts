@@ -10,14 +10,18 @@ import {
     SshTarget,
     statRemoteFile,
     statRemoteFiles,
+    wrapPosixShellCommand,
 } from '../sshConnection';
 import {
+    computeDisplayedRemoteLogSize,
     formatByteSize,
     formatLogTruncationNotice,
     hasLogChanged,
     isLogCheckDue,
     LARGE_LOG_CHECK_EVERY,
     MAX_REMOTE_LOG_BYTES,
+    RecentStatCache,
+    resolveRemoteClusterPath,
 } from '../clusterLogs';
 import { normalizeOpenableFilePath, SlurmService } from '../slurmService';
 
@@ -31,7 +35,10 @@ describe('remote file commands', () => {
     it('quote the path for the cluster\'s shell and end options before it', () => {
         const stat = `stat -L -c '%s %Y %F' -- '/home/ada/it'\\''s $HOME.out'`;
         // A miss is checked again after listing the folder, which makes NFS look again
-        assert.equal(buildStatCommand(`/home/ada/it's $HOME.out`), `${stat} 2>/dev/null || { ls -a -- '/home/ada' >/dev/null 2>&1; ${stat}; }`);
+        assert.equal(
+            buildStatCommand(`/home/ada/it's $HOME.out`),
+            wrapPosixShellCommand(`${stat} 2>/dev/null || { ls -a -- '/home/ada' >/dev/null 2>&1; ${stat}; }`),
+        );
         assert.equal(buildTailCommand('/home/ada/-train.out', 10_485_760), `tail -c 10485760 -- '/home/ada/-train.out'`);
     });
 
@@ -79,8 +86,12 @@ describe('statRemoteFile', () => {
 
 describe('statRemoteFiles', () => {
     it('stats every open log in one call, one line each, a dash for one that can\'t be stat\'ed', async () => {
-        assert.equal(buildStatManyCommand(['/a.out', '/b.err']),
-            `{ ${buildStatCommand('/a.out')}; } 2>/dev/null || echo -; { ${buildStatCommand('/b.err')}; } 2>/dev/null || echo -`);
+        const rawA = `stat -L -c '%s %Y %F' -- '/a.out' 2>/dev/null || { ls -a -- '/' >/dev/null 2>&1; stat -L -c '%s %Y %F' -- '/a.out'; }`;
+        const rawB = `stat -L -c '%s %Y %F' -- '/b.err' 2>/dev/null || { ls -a -- '/' >/dev/null 2>&1; stat -L -c '%s %Y %F' -- '/b.err'; }`;
+        assert.equal(
+            buildStatManyCommand(['/a.out', '/b.err']),
+            wrapPosixShellCommand(`{ ${rawA}; } 2>/dev/null || echo -; { ${rawB}; } 2>/dev/null || echo -`),
+        );
 
         let calls = 0;
         const stats = await statRemoteFiles(TARGET, ['/a.out', '/gone.out', '/b.err'], async (_file, args) => {
@@ -147,6 +158,45 @@ describe('log truncation notice', () => {
         assert.equal(formatByteSize(MAX_REMOTE_LOG_BYTES), '10 MB');
         assert.equal(formatByteSize(3.4 * 1024 ** 3), '3.4 GB');
         assert.equal(formatLogTruncationNotice(3.4 * 1024 ** 3), '[Showing the last 10 MB of this 3.4 GB log.]\n\n');
+        assert.equal(computeDisplayedRemoteLogSize(512), 512);
+        const huge = 3.4 * 1024 ** 3;
+        assert.equal(
+            computeDisplayedRemoteLogSize(huge),
+            MAX_REMOTE_LOG_BYTES + Buffer.byteLength(formatLogTruncationNotice(huge)),
+        );
+    });
+});
+
+describe('resolveRemoteClusterPath', () => {
+    it('keeps absolute paths, resolves relative ones against remote homeDir, and rejects unresolvable relative paths', () => {
+        assert.equal(resolveRemoteClusterPath('/scratch/train.out', '/home/ada'), '/scratch/train.out');
+        assert.equal(resolveRemoteClusterPath('logs/train.out', '/home/ada'), '/home/ada/logs/train.out');
+        assert.equal(resolveRemoteClusterPath('logs/train.out', undefined), undefined);
+    });
+});
+
+describe('RecentStatCache', () => {
+    it('reuses a stat within TTL across get and consume, expires past TTL, and prunes closed keys', () => {
+        let now = 1_000;
+        const cache = new RecentStatCache<{ size: number }>(2_000, () => now);
+
+        cache.set('slurm-cluster://raven/a.out', { size: 42 });
+        cache.set('slurm-cluster://raven/b.out', { size: 99 });
+
+        now = 2_500;
+        assert.deepEqual(cache.get('slurm-cluster://raven/a.out'), { size: 42 });
+        assert.deepEqual(cache.consume('slurm-cluster://raven/a.out'), { size: 42 });
+        assert.equal(cache.get('slurm-cluster://raven/a.out'), undefined);
+
+        // Pruning drops entries not in the open set
+        cache.set('slurm-cluster://raven/c.out', { size: 7 });
+        cache.prune(new Set(['slurm-cluster://raven/b.out']));
+        assert.equal(cache.get('slurm-cluster://raven/c.out'), undefined);
+        assert.deepEqual(cache.get('slurm-cluster://raven/b.out'), { size: 99 });
+
+        // Advancing past TTL expires remaining entries
+        now = 3_000;
+        assert.equal(cache.get('slurm-cluster://raven/b.out'), undefined);
     });
 });
 

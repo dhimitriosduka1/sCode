@@ -46,9 +46,22 @@ const MAX_SOCKET_PATH_LENGTH = 103 - 17;
 /** No prompt may ever come from a graphical askpass helper either; signing in happens in a terminal. */
 const SSH_ENV = { ...process.env, SSH_ASKPASS_REQUIRE: 'never' };
 
+/** Refuses platforms where OpenSSH ControlMaster over Unix sockets is unavailable. */
+export function assertSshControlMasterSupported(platform: NodeJS.Platform = process.platform): void {
+    if (platform === 'win32') {
+        throw new Error('Connecting over SSH uses OpenSSH ControlMaster, which is supported on Linux and macOS, not Windows.');
+    }
+}
+
+/** Runs a POSIX shell command through `sh -c`, so it works even if the remote login shell is csh, tcsh, or fish. */
+export function wrapPosixShellCommand(command: string): string {
+    return `sh -c ${quoteForShell(command)}`;
+}
+
 /** The command line sent to the cluster's shell, run from `cwd` when given. */
 export function buildRemoteCommand(command: string, cwd?: string): string {
-    return cwd ? `cd ${quoteForShell(cwd)} && ${command}` : command;
+    const inner = cwd ? `cd ${quoteForShell(cwd)} && ${command}` : command;
+    return wrapPosixShellCommand(inner);
 }
 
 /**
@@ -130,6 +143,7 @@ export function getSocketDirBase(): string {
  * rather than repaired.
  */
 export function ensurePrivateSocketDir(baseDir: string = getSocketDirBase()): string {
+    assertSshControlMasterSupported();
     const uid = process.getuid?.() ?? 0;
     const dir = path.join(baseDir, `scode-ssh-${uid}`);
     try {
@@ -240,6 +254,34 @@ export class RemoteFileError extends Error {
     }
 }
 
+const REMOTE_HOME_MARKER = '__SCODE_HOME__=';
+
+/** Command that prints the remote `$HOME` tagged with a marker so noisy login scripts cannot corrupt it. */
+export function buildRemoteHomeCommand(): string {
+    return wrapPosixShellCommand(`printf '\\n${REMOTE_HOME_MARKER}%s\\n' "$HOME"`);
+}
+
+/** Extracts the remote absolute home path from `buildRemoteHomeCommand`'s output. */
+export function parseRemoteHomeOutput(output: string): string | undefined {
+    const match = output.match(/^__SCODE_HOME__=(\/.*)$/m);
+    return match?.[1].trim() || undefined;
+}
+
+/** The home folder of the account on the host, or undefined if the shell does not say. */
+export async function readRemoteHome(target: SshTarget, run: ExecFileRunner = execFileRunner): Promise<string | undefined> {
+    try {
+        const { stdout } = await run('ssh', buildRunArgs(target, buildRemoteHomeCommand()), { timeout: 15_000 });
+        return parseRemoteHomeOutput(stdout);
+    } catch {
+        return undefined;
+    }
+}
+
+function buildRawStatCommand(filePath: string): string {
+    const stat = `stat -L -c '%s %Y %F' -- ${quoteForShell(filePath)}`;
+    return `${stat} 2>/dev/null || { ls -a -- ${quoteForShell(path.posix.dirname(filePath))} >/dev/null 2>&1; ${stat}; }`;
+}
+
 /**
  * GNU stat (as on Linux clusters), following symlinks: size, modification time,
  * type. A miss is checked again after listing the folder: on NFS, a login node
@@ -248,8 +290,7 @@ export class RemoteFileError extends Error {
  * reading the folder makes it look again.
  */
 export function buildStatCommand(filePath: string): string {
-    const stat = `stat -L -c '%s %Y %F' -- ${quoteForShell(filePath)}`;
-    return `${stat} 2>/dev/null || { ls -a -- ${quoteForShell(path.posix.dirname(filePath))} >/dev/null 2>&1; ${stat}; }`;
+    return wrapPosixShellCommand(buildRawStatCommand(filePath));
 }
 
 /** Parses `buildStatCommand`'s output, e.g. `1234 1730720000 regular file`. */
@@ -308,7 +349,9 @@ export async function statRemoteFile(target: SshTarget, filePath: string, run: E
  * what `buildStatCommand` prints or `-` when the path could not be stat'ed.
  */
 export function buildStatManyCommand(filePaths: string[]): string {
-    return filePaths.map((filePath) => `{ ${buildStatCommand(filePath)}; } 2>/dev/null || echo -`).join('; ');
+    return wrapPosixShellCommand(
+        filePaths.map((filePath) => `{ ${buildRawStatCommand(filePath)}; } 2>/dev/null || echo -`).join('; '),
+    );
 }
 
 /** Stats several paths on the cluster at once; a path that can't be stat'ed comes back undefined. */
@@ -338,9 +381,23 @@ export async function checkSharedFolder(
     target: SshTarget,
     folder: string,
     run: ExecFileRunner = execFileRunner,
+    options?: { checkRemoteFirst?: boolean },
 ): Promise<SharedFolderCheck> {
     if (!fs.existsSync(folder)) {
         return { shared: false, reason: `${folder} does not exist on this computer` };
+    }
+    if (options?.checkRemoteFirst) {
+        try {
+            const remoteStat = await statRemoteFile(target, folder, run);
+            if (remoteStat.type !== 'directory') {
+                return { shared: false, reason: `${folder} is not a directory on ${target.alias}` };
+            }
+        } catch (error) {
+            if (error instanceof RemoteFileError && (error.reason === 'missing' || error.reason === 'denied')) {
+                return { shared: false, reason: `${folder} does not exist on ${target.alias}` };
+            }
+            return { shared: false, reason: `checking ${folder} there failed: ${(error as Error).message}` };
+        }
     }
     const probe = path.join(folder, `.scode-shared-check-${randomBytes(16).toString('hex')}`);
     try {
@@ -491,7 +548,10 @@ export function startMasterInBackground(
 
         let stderr = '';
         let settled = false;
+        let settling = false;
         let exited = false;
+        let pollTimer: NodeJS.Timeout | undefined;
+        let drainTimer: NodeJS.Timeout | undefined;
         child.stderr?.setEncoding('utf8');
         child.stderr?.on('data', (chunk: string) => {
             stderr += chunk;
@@ -503,10 +563,12 @@ export function startMasterInBackground(
                 return;
             }
             settled = true;
+            clearTimeout(pollTimer);
+            clearTimeout(drainTimer);
             // Stop listening: a jump host's helper can hold stderr open as long as the master lives
             child.stderr?.destroy();
             if (!exited) {
-                child.kill();
+                killDetachedProcess(child);
             }
             resolve(result);
         };
@@ -527,16 +589,17 @@ export function startMasterInBackground(
             } else if (Date.now() - startedAt >= timeoutMs) {
                 finish({ status: 'failed', stderr: `${stderr}\nTimed out signing in`.trim() });
             } else {
-                setTimeout(poll, BACKGROUND_POLL_MS);
+                pollTimer = setTimeout(poll, BACKGROUND_POLL_MS);
             }
         };
-        setTimeout(poll, BACKGROUND_POLL_MS);
+        pollTimer = setTimeout(poll, BACKGROUND_POLL_MS);
 
         let exitCode: number | null = null;
         const settleOnExit = async () => {
-            if (settled) {
+            if (settled || settling) {
                 return;
             }
+            settling = true;
             if (exitCode === 0 && await isMasterRunning(target)) {
                 finish({ status: 'started' });
             } else {
@@ -547,7 +610,7 @@ export function startMasterInBackground(
             exited = true;
             exitCode = code;
             // Wait for stderr to drain, which says why, but not forever
-            setTimeout(() => void settleOnExit(), STDERR_DRAIN_MS);
+            drainTimer = setTimeout(() => void settleOnExit(), STDERR_DRAIN_MS);
         });
         child.on('close', () => void settleOnExit());
         child.on('error', (error) => {
@@ -555,4 +618,16 @@ export function startMasterInBackground(
             finish({ status: 'failed', stderr: error.message });
         });
     });
+}
+
+function killDetachedProcess(child: ChildProcess): void {
+    if (child.pid !== undefined && process.platform !== 'win32') {
+        try {
+            process.kill(-child.pid, 'SIGTERM');
+            return;
+        } catch {
+            // Process group already gone; fall back to the direct child handle
+        }
+    }
+    child.kill();
 }

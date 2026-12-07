@@ -22,6 +22,12 @@ case "$(cat "$dir/mode")" in
     denied) echo "user@raven: Permission denied (publickey,keyboard-interactive)." >&2; exit 255 ;;
     # Another master holds the socket: ssh stays connected without multiplexing
     taken) echo "ControlSocket /tmp/x already exists, disabling multiplexing" >&2; exec sleep 30 ;;
+    # Simulates a stalled ProxyJump/helper child inside the detached process group
+    hang)
+        sleep 30 &
+        echo $! > "$dir/child.pid"
+        wait
+        ;;
 esac
 `, { mode: 0o755 });
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
@@ -38,7 +44,10 @@ function setUp(mode: string, runningMasterPid?: number): void {
 }
 
 describe('startMasterInBackground', () => {
-    afterEach(() => fs.rmSync(path.join(bin, 'master'), { force: true }));
+    afterEach(() => {
+        fs.rmSync(path.join(bin, 'master'), { force: true });
+        fs.rmSync(path.join(bin, 'child.pid'), { force: true });
+    });
     after(() => fs.rmSync(bin, { recursive: true, force: true }));
 
     it('has started the master once ssh signs in, forks it and returns', async () => {
@@ -65,5 +74,37 @@ describe('startMasterInBackground', () => {
         const startedAt = Date.now();
         assert.deepEqual(await startMasterInBackground(TARGET), { status: 'shared' });
         assert.ok(Date.now() - startedAt < 10_000, 'did not wait for ssh to give up');
+    });
+
+    it('kills the whole detached process group (including helper children) when cancelled', async () => {
+        setUp('hang');
+        let cancelled = false;
+        const promise = startMasterInBackground(TARGET, { isCancelled: () => cancelled, timeoutMs: 10_000 });
+
+        const pidFile = path.join(bin, 'child.pid');
+        const deadline = Date.now() + 5_000;
+        while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.ok(fs.existsSync(pidFile), 'helper child should have started');
+        const childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        assert.ok(Number.isInteger(childPid) && childPid > 0);
+
+        cancelled = true;
+        const result = await promise;
+        assert.deepEqual(result, { status: 'failed', stderr: 'Cancelled' });
+
+        // Give the OS a moment to reap the terminated child in the detached process group
+        let alive = true;
+        for (let attempt = 0; attempt < 20; attempt++) {
+            try {
+                process.kill(childPid, 0);
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            } catch {
+                alive = false;
+                break;
+            }
+        }
+        assert.equal(alive, false, `helper child pid ${childPid} should have been terminated with the process group`);
     });
 });

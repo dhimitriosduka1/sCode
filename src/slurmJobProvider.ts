@@ -324,9 +324,11 @@ export class SubmitScriptItem extends vscode.TreeItem {
         public readonly filePath: string,
         public readonly isCached: boolean,
         public readonly cachedAt?: string,
+        openLocally: boolean = true,
     ) {
         super(label, vscode.TreeItemCollapsibleState.None);
 
+        const openOnThisMachine = isCached || openLocally;
         if (isCached) {
             this.tooltip = new vscode.MarkdownString(formatTooltipMarkdown({
                 title: 'Submit script',
@@ -341,9 +343,11 @@ export class SubmitScriptItem extends vscode.TreeItem {
         } else {
             this.tooltip = new vscode.MarkdownString(formatTooltipMarkdown({
                 title: 'Submit script',
-                summary: 'Current file',
+                summary: openOnThisMachine ? 'Current file' : 'Current file (read-only)',
                 details: [{ label: 'Path', value: `\`${filePath}\`` }],
-                note: 'Click to open the current version of the script.',
+                note: openOnThisMachine
+                    ? 'Click to open the current version of the script.'
+                    : 'Click to view the submit script read-only from the cluster.',
             }));
             this.iconPath = new vscode.ThemeIcon('file-code');
         }
@@ -351,13 +355,12 @@ export class SubmitScriptItem extends vscode.TreeItem {
         this.contextValue = 'submitScript';
         this.description = isCached ? '(cached at submission)' : filePath;
 
-        // Make the item clickable to open the file. Scripts open from this machine,
-        // editable, also when connected to a cluster: the file system is shared,
-        // and the cached copy is kept here
+        // Open locally (editable) when the file system is shared or cached here;
+        // otherwise open read-only from the cluster over SSH.
         this.command = {
             command: 'slurmJobs.openFile',
             title: 'Open File',
-            arguments: [filePath, { onThisMachine: true }],
+            arguments: openOnThisMachine ? [filePath, { onThisMachine: true }] : [filePath],
         };
     }
 }
@@ -753,15 +756,18 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
 
         // Add submit script links
         if (job.submitScript && job.submitScript !== 'N/A') {
-            // Current version of the script
+            const account = this.slurmService.getAccount();
+            // Current version of the script (editable when local/shared, read-only over SSH otherwise)
             children.push(new SubmitScriptItem(
                 'Submit Script (current)',
                 job.submitScript,
-                false
+                false,
+                undefined,
+                account.sharedFileSystem !== false,
             ));
 
             // Cached version (if available)
-            const cluster = this.slurmService.getAccount().cluster;
+            const cluster = account.cluster;
             if (this.scriptCache && this.scriptCache.has(job.jobId, cluster)) {
                 const cachedPath = this.scriptCache.getCachedScriptPath(job.jobId, cluster);
                 const cachedAt = this.scriptCache.formatCacheTime(job.jobId, cluster);

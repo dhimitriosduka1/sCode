@@ -55,6 +55,8 @@ export interface SlurmAccount {
     username?: string;
     homeDir?: string;
     cluster?: string;
+    /** Whether local script paths exist at the same path on the cluster; true locally. */
+    sharedFileSystem?: boolean;
 }
 export type SlurmAccountProvider = () => SlurmAccount;
 
@@ -2023,9 +2025,10 @@ export class SlurmService {
                 // Cache the paths for later use in history
                 await this.cacheJobPaths(job.jobId, details.stdoutPath, details.stderrPath, details.workDir);
 
-                // Cache the submit script if not already cached
-                if (this.scriptCache && job.submitScript && job.submitScript !== 'N/A') {
-                    job.cachedSubmitScript = await this.scriptCache.cacheScript(job.jobId, job.submitScript, this.getAccount().cluster);
+                // Cache the submit script if not already cached (only when local paths match the cluster)
+                const account = this.getAccount();
+                if (this.scriptCache && account.sharedFileSystem !== false && job.submitScript && job.submitScript !== 'N/A') {
+                    job.cachedSubmitScript = await this.scriptCache.cacheScript(job.jobId, job.submitScript, account.cluster);
                 }
             }));
 
@@ -2086,7 +2089,7 @@ export class SlurmService {
         // Whether squeue is on PATH cannot change within a session, and this is called
         // on every tree render, so probe once and reuse the answer.
         if (this.availabilityProbe === undefined) {
-            this.availabilityProbe = this.commandRunner('which squeue')
+            this.availabilityProbe = this.commandRunner('command -v squeue >/dev/null 2>&1 || which squeue >/dev/null 2>&1')
                 .then(() => true)
                 .catch(() => false);
         }
