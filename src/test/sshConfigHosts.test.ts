@@ -3,7 +3,15 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { formatSshHostTarget, globPaths, readSshConfigHosts } from '../sshConfigHosts';
+import {
+    DEFAULT_SSH_CONFIG_TEMPLATE,
+    ensureSshConfigFile,
+    formatSshHostTarget,
+    globPaths,
+    hasSshConfigFile,
+    isSshConfigPath,
+    readSshConfigHosts,
+} from '../sshConfigHosts';
 
 const HOME = '/home/ada';
 const CONFIG = '/home/ada/.ssh/config';
@@ -156,5 +164,77 @@ describe('globPaths', () => {
         } finally {
             fs.rmSync(root, { recursive: true, force: true });
         }
+    });
+});
+
+describe('ensureSshConfigFile and hasSshConfigFile', () => {
+    it('creates ~/.ssh (0700) and config (0600) with a comment-only template when missing', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-ensure-'));
+        const sshDir = path.join(home, '.ssh');
+        const configPath = path.join(sshDir, 'config');
+        try {
+            assert.equal(hasSshConfigFile(configPath), false);
+
+            const created = ensureSshConfigFile(configPath);
+            assert.deepEqual(created, { path: configPath, created: true });
+            assert.equal(hasSshConfigFile(configPath), true);
+            assert.equal(fs.readFileSync(configPath, 'utf8'), DEFAULT_SSH_CONFIG_TEMPLATE);
+            assert.deepEqual(readSshConfigHosts(configPath, { homeDir: home }), []);
+
+            if (process.platform !== 'win32') {
+                assert.equal(fs.statSync(sshDir).mode & 0o777, 0o700);
+                assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+            }
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps an existing config file or valid symlink untouched', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-existing-'));
+        try {
+            const realConfig = path.join(root, 'dotfiles-ssh-config');
+            fs.writeFileSync(realConfig, 'Host cluster\n  HostName login.example.org\n');
+
+            const direct = ensureSshConfigFile(realConfig);
+            assert.deepEqual(direct, { path: realConfig, created: false });
+            assert.equal(fs.readFileSync(realConfig, 'utf8'), 'Host cluster\n  HostName login.example.org\n');
+
+            const linkPath = path.join(root, 'config');
+            fs.symlinkSync(realConfig, linkPath);
+            assert.equal(hasSshConfigFile(linkPath), true);
+            assert.deepEqual(ensureSshConfigFile(linkPath), { path: linkPath, created: false });
+            assert.equal(fs.readFileSync(realConfig, 'utf8'), 'Host cluster\n  HostName login.example.org\n');
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it('refuses a broken symlink or directory without clobbering it', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-invalid-'));
+        try {
+            const brokenLink = path.join(root, 'broken');
+            fs.symlinkSync(path.join(root, 'does-not-exist'), brokenLink);
+            assert.equal(hasSshConfigFile(brokenLink), false);
+            assert.throws(() => ensureSshConfigFile(brokenLink), /broken symlink/);
+
+            const dirPath = path.join(root, 'config-dir');
+            fs.mkdirSync(dirPath);
+            assert.equal(hasSshConfigFile(dirPath), false);
+            assert.throws(() => ensureSshConfigFile(dirPath), /directory/);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('isSshConfigPath', () => {
+    it('matches ~/.ssh/config, files inside ~/.ssh, and included files outside it', () => {
+        const home = '/home/ada';
+        assert.equal(isSshConfigPath('/home/ada/.ssh/config', [], home), true);
+        assert.equal(isSshConfigPath('/home/ada/.ssh/config.d/clusters', [], home), true);
+        assert.equal(isSshConfigPath('/home/ada/.orbstack/ssh/config', ['/home/ada/.orbstack/ssh/config'], home), true);
+        assert.equal(isSshConfigPath('/home/ada/.ssh-backup/config', [], home), false);
+        assert.equal(isSshConfigPath('/home/ada/project/train.slurm', [], home), false);
     });
 });

@@ -19,7 +19,15 @@ import { hasUnresolvedSlurmPathPlaceholders, normalizeOpenableFilePath, SlurmSer
 import { JobPathCache } from './jobPathCache';
 import { AutoRefreshScheduler } from './autoRefreshScheduler';
 import { SubmitScriptCache } from './submitScriptCache';
-import { formatSshHostTarget, readSshConfigHosts, SshConfigHost } from './sshConfigHosts';
+import {
+    ensureSshConfigFile,
+    formatSshHostTarget,
+    getDefaultSshConfigPath,
+    hasSshConfigFile,
+    isSshConfigPath,
+    readSshConfigHosts,
+    SshConfigHost,
+} from './sshConfigHosts';
 import { ClusterConnection, ClusterConnectionState } from './clusterConnection';
 import { CLUSTER_FILE_SCHEME, clusterFileUri, ClusterFileSystemProvider } from './clusterFileSystem';
 import { RemoteFileError } from './sshConnection';
@@ -367,6 +375,8 @@ export function activate(context: vscode.ExtensionContext) {
         treeDataProvider: sshHostsProvider,
     });
     context.subscriptions.push(sshHostsProvider, slurmStatusView);
+    let slurmUnavailable = false;
+    let loadedSshConfigFiles = new Set<string>();
     // `refreshViews` re-renders the job views for wherever commands now run. It
     // runs while they are hidden: before they show when Slurm is found, after
     // they hide when it is not, so none re-renders on screen against the wrong
@@ -395,8 +405,17 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         // The hosts go in before the status flips, so the no-hosts message never flashes
+        slurmUnavailable = !available;
         const hosts = available ? [] : readSshConfigHosts();
+        loadedSshConfigFiles = new Set(hosts.map((host) => host.configFile));
         sshHostsProvider.setHosts(hosts);
+        if (!available) {
+            await vscode.commands.executeCommand(
+                'setContext',
+                'slurmClusterManager.hasSshConfig',
+                hasSshConfigFile(),
+            );
+        }
         const notice = connection.kind === 'local' ? connection.notice : undefined;
         slurmStatusView.message = hosts.length > 0
             ? `${notice ?? 'No Slurm on this machine.'} Connect to a cluster:`
@@ -435,6 +454,48 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(vscode.commands.registerCommand('slurmStatus.refresh', () => {
         clusterConnection.clearNotice();
         void updateSlurmAvailabilityContext();
+    }));
+
+    // Opens the host's declaring config file, or ~/.ssh/config (creating it if missing)
+    context.subscriptions.push(vscode.commands.registerCommand('slurmStatus.openSshConfig', async (target?: SshConfigHost | { host?: SshConfigHost }) => {
+        const host = target && 'alias' in target ? target : target?.host;
+        const requestedPath = host?.configFile && hasSshConfigFile(host.configFile)
+            ? host.configFile
+            : getDefaultSshConfigPath();
+
+        let result: { path: string; created: boolean };
+        try {
+            result = ensureSshConfigFile(requestedPath);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            void vscode.window.showErrorMessage(`Could not open SSH config: ${message}`);
+            return;
+        }
+
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(result.path));
+        const editor = await vscode.window.showTextDocument(document, { preview: false });
+
+        if (result.created) {
+            const end = document.lineAt(document.lineCount - 1).range.end;
+            editor.selection = new vscode.Selection(end, end);
+            editor.revealRange(new vscode.Range(end, end));
+            if (slurmUnavailable && clusterConnection.getState().kind === 'local') {
+                void updateSlurmAvailabilityContext();
+            }
+            void vscode.window.showInformationMessage('Created ~/.ssh/config. Add a Host entry and save to connect.');
+        }
+    }));
+
+    // Refresh the host list automatically when the user saves their SSH config
+    context.subscriptions.push(vscode.workspace.onDidSaveTextDocument((document) => {
+        if (
+            document.uri.scheme === 'file'
+            && slurmUnavailable
+            && clusterConnection.getState().kind === 'local'
+            && isSshConfigPath(document.uri.fsPath, loadedSshConfigFiles)
+        ) {
+            void updateSlurmAvailabilityContext();
+        }
     }));
 
     // Rows pass their host when clicked; the inline Connect button passes the row

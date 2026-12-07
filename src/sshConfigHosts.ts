@@ -33,6 +33,108 @@ export function getDefaultSshConfigPath(homeDir: string = os.homedir()): string 
     return path.join(homeDir, '.ssh', 'config');
 }
 
+/** Starter content written when creating a new `~/.ssh/config` file from the extension. */
+export const DEFAULT_SSH_CONFIG_TEMPLATE = [
+    '# Add a Slurm cluster host, then save this file to list it in the SLURM Cluster sidebar.',
+    '# Example:',
+    '# Host my-cluster',
+    '#     HostName login.cluster.example.edu',
+    '#     User your-username',
+    '',
+].join('\n');
+
+export interface EnsureSshConfigResult {
+    path: string;
+    created: boolean;
+}
+
+/** Whether an SSH config file exists and is a readable regular file (following symlinks). */
+export function hasSshConfigFile(configPath: string = getDefaultSshConfigPath()): boolean {
+    try {
+        return fs.statSync(configPath).isFile();
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Ensures an SSH config file exists on disk so the editor can open it directly.
+ * When missing, creates its parent directory (`0700`) and the file (`0600`) with a
+ * commented starter template so OpenSSH accepts its permissions on POSIX systems.
+ */
+export function ensureSshConfigFile(
+    configPath: string = getDefaultSshConfigPath(),
+    template: string = DEFAULT_SSH_CONFIG_TEMPLATE,
+): EnsureSshConfigResult {
+    try {
+        const stat = fs.statSync(configPath);
+        if (stat.isDirectory()) {
+            throw new Error(`SSH config path is a directory: ${configPath}`);
+        }
+        return { path: configPath, created: false };
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT') {
+            throw error;
+        }
+    }
+
+    // Distinguish a broken symlink from a genuinely missing file so we never clobber it
+    try {
+        if (fs.lstatSync(configPath).isSymbolicLink()) {
+            throw new Error(`SSH config path is a broken symlink: ${configPath}`);
+        }
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT') {
+            throw error;
+        }
+    }
+
+    const sshDir = path.dirname(configPath);
+    fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+
+    try {
+        fs.writeFileSync(configPath, template, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        return { path: configPath, created: true };
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
+            if (fs.statSync(configPath).isDirectory()) {
+                throw new Error(`SSH config path is a directory: ${configPath}`);
+            }
+            return { path: configPath, created: false };
+        }
+        throw error;
+    }
+}
+
+/** Whether saving `filePath` could affect the hosts read from the user's SSH config. */
+export function isSshConfigPath(
+    filePath: string,
+    extraConfigFiles: Iterable<string> = [],
+    homeDir: string = os.homedir(),
+): boolean {
+    const resolved = path.resolve(filePath);
+    const defaultConfig = path.resolve(getDefaultSshConfigPath(homeDir));
+    if (resolved === defaultConfig) {
+        return true;
+    }
+
+    const sshDir = path.resolve(homeDir, '.ssh');
+    const rel = path.relative(sshDir, resolved);
+    if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return true;
+    }
+
+    for (const extra of extraConfigFiles) {
+        if (path.resolve(extra) === resolved) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /**
  * Lists the hosts an SSH config declares, following its `Include`s, in the order
  * ssh reads them. Patterns (`*`, `?`, `!negated`) name no single host and are

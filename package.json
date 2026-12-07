@@ -109,8 +109,13 @@
       },
       {
         "view": "slurmStatus",
-        "contents": "Slurm is not available on this machine: the squeue command was not found. No hosts to connect to were found in ~/.ssh/config.",
-        "when": "slurmClusterManager.slurmStatus == unavailable"
+        "contents": "Slurm is not available on this machine: the squeue command was not found. No ~/.ssh/config file was found.\n[Create SSH Config](command:slurmStatus.openSshConfig)",
+        "when": "slurmClusterManager.slurmStatus == unavailable && !slurmClusterManager.hasSshConfig"
+      },
+      {
+        "view": "slurmStatus",
+        "contents": "Slurm is not available on this machine: the squeue command was not found. No hosts to connect to were found in ~/.ssh/config.\n[Open SSH Config](command:slurmStatus.openSshConfig)",
+        "when": "slurmClusterManager.slurmStatus == unavailable && slurmClusterManager.hasSshConfig"
       }
     ],
     "commands": [
@@ -118,6 +123,12 @@
         "command": "slurmStatus.refresh",
         "title": "Refresh SSH Hosts",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "slurmStatus.openSshConfig",
+        "title": "Open SSH Config",
+        "category": "SLURM",
+        "icon": "$(gear)"
       },
       {
         "command": "slurmStatus.connect",
@@ -350,6 +361,11 @@
           "group": "navigation@1"
         },
         {
+          "command": "slurmStatus.openSshConfig",
+          "when": "view == slurmStatus && slurmClusterManager.slurmStatus == unavailable",
+          "group": "navigation@2"
+        },
+        {
           "command": "slurmPartitionUsage.refresh",
           "when": "view == slurmPartitionUsage || view == slurmCpuPartitionUsage",
           "group": "navigation@1"
@@ -435,6 +451,11 @@
           "command": "slurmStatus.connect",
           "when": "view == slurmStatus && viewItem == sshHost",
           "group": "inline@1"
+        },
+        {
+          "command": "slurmStatus.openSshConfig",
+          "when": "view == slurmStatus && viewItem == sshHost",
+          "group": "actions@1"
         },
         {
           "command": "slurmJobs.cancelAllPendingJobs",
