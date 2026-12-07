@@ -11,7 +11,20 @@ import {
     getFairShareSummary,
     rankJobAccounts,
 } from './fairShareRanking';
-import { describeNeverRunCount, getSlurmJobRowParts, shouldShowStatusCategory, StatusCategory } from './slurmJobRow';
+import {
+    describeEndingSoonCount,
+    formatSearchMatchSummary,
+    getCategoryContextValue,
+    getJobContextValue,
+    getJobStatusCategory,
+    getSlurmJobRowParts,
+    groupJobsByStatusCategory,
+    matchesActiveJobSearch,
+    shouldShowStatusCategory,
+    sortCategoryJobs,
+    STATUS_CATEGORY_ORDER,
+    StatusCategory,
+} from './slurmJobRow';
 import { DependencyStatus, QueueDependencies } from './jobDependencies';
 import { createMaintenanceWarningItem } from './maintenanceWarningItem';
 import { RefreshGate } from './refreshGate';
@@ -26,44 +39,32 @@ import { formatTooltipMarkdown, TooltipDetail } from './tooltipMarkdown';
 interface CategoryInfo {
     label: string;
     icon: vscode.ThemeIcon;
-    states: string[];
 }
 
 const CATEGORIES: Record<StatusCategory, CategoryInfo> = {
     running: {
         label: 'Running',
         icon: new vscode.ThemeIcon('play-circle', new vscode.ThemeColor('charts.green')),
-        states: ['R', 'CF'],
     },
     pending: {
         label: 'Pending',
         icon: new vscode.ThemeIcon('clock', new vscode.ThemeColor('charts.yellow')),
-        states: ['PD'],
+    },
+    held: {
+        label: 'Held',
+        icon: new vscode.ThemeIcon('lock', new vscode.ThemeColor('charts.orange')),
+    },
+    neverRuns: {
+        label: 'Never Runs',
+        icon: new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('charts.red')),
     },
     completing: {
         label: 'Completing',
         icon: new vscode.ThemeIcon('sync', new vscode.ThemeColor('charts.blue')),
-        states: ['CG'],
     },
     other: {
         label: 'Other',
         icon: new vscode.ThemeIcon('circle-outline'),
-        states: ['CD', 'F', 'TO', 'CA', 'NF', 'PR', 'S'],
-    },
-};
-
-const NEVER_RUNS_SCHEME = 'slurm-job-never-runs';
-
-/**
- * Turns the name of a job that can never start red, like its icon. A file
- * decoration is the one way to colour a row's label, so such a row goes by a
- * URI of its own.
- */
-export const neverRunsDecorationProvider: vscode.FileDecorationProvider = {
-    provideFileDecoration(uri) {
-        return uri.scheme === NEVER_RUNS_SCHEME
-            ? { color: new vscode.ThemeColor('list.errorForeground') }
-            : undefined;
     },
 };
 
@@ -71,10 +72,6 @@ export const neverRunsDecorationProvider: vscode.FileDecorationProvider = {
  * Category item representing a group of jobs by status
  */
 export class StatusCategoryItem extends vscode.TreeItem {
-    /** The group's jobs that can never start, which its header counts and offers to cancel. */
-    public readonly neverRunJobs: SlurmJob[];
-    public readonly neverRunJobCount: number;
-
     constructor(
         public readonly category: StatusCategory,
         public readonly jobCount: number,
@@ -91,23 +88,13 @@ export class StatusCategoryItem extends vscode.TreeItem {
         this.iconPath = jobCount > 0
             ? info.icon
             : new vscode.ThemeIcon(info.icon.id, new vscode.ThemeColor('disabledForeground'));
-        this.neverRunJobs = (jobs ?? []).filter((job) => dependencies?.describe(job)?.kind === 'never');
-        this.neverRunJobCount = countJobsBestEffort(this.neverRunJobs.map(job => job.jobId));
-        this.description = describeNeverRunCount(this.neverRunJobCount);
-        if (category === 'pending' && jobCount > 0) {
-            let context = 'statusCategoryPending';
-            if (jobs) {
-                const hasNonHeld = jobs.some(j => !isJobHeld(j.pendingReason));
-                const hasHeld = jobs.some(j => isJobHeld(j.pendingReason));
-                if (hasNonHeld) { context += 'HasNonHeld'; }
-                if (hasHeld) { context += 'HasHeld'; }
-            }
-            this.contextValue = context;
-        } else if (category === 'running' && jobCount > 0) {
-            this.contextValue = 'statusCategoryRunning';
-        } else {
-            this.contextValue = 'statusCategory';
+        if (category === 'running' && jobs && jobs.length > 0) {
+            const endingSoonCount = countJobsBestEffort(
+                jobs.filter(isNearTimeLimit).map(job => job.jobId),
+            );
+            this.description = describeEndingSoonCount(endingSoonCount);
         }
+        this.contextValue = getCategoryContextValue(category, jobs ?? []);
     }
 }
 
@@ -125,29 +112,16 @@ export class SlurmJobItem extends vscode.TreeItem {
         super(rowParts.label, vscode.TreeItemCollapsibleState.Collapsed);
 
         this.description = rowParts.description;
-        this.tooltip = this.createTooltip();
+        this.tooltip = this.createTooltip(dependency);
         this.iconPath = this.getStateIcon(dependency);
-        if (dependency?.kind === 'never') {
-            this.resourceUri = vscode.Uri.from({ scheme: NEVER_RUNS_SCHEME, path: `/${job.jobId}` });
-        }
-        // Use pending-specific context values so package.json can show the right inline actions
-        const isMainJobArray = job.jobId.includes('[');
-        const isHeld = isJobHeld(job.pendingReason);
-        if (job.state === 'PD') {
-            if (isMainJobArray) {
-                this.contextValue = isHeld ? 'slurmJobPendingArrayHeld' : 'slurmJobPendingArray';
-            } else {
-                this.contextValue = isHeld ? 'slurmJobPendingHeld' : 'slurmJobPending';
-            }
-        } else {
-            this.contextValue = isMainJobArray ? 'slurmJobArray' : 'slurmJob';
-        }
+        // Use pending/hold/never-run-specific context values so package.json can show the right inline actions
+        this.contextValue = getJobContextValue(job, dependency);
         this.checkboxState = isChecked
             ? vscode.TreeItemCheckboxState.Checked
             : vscode.TreeItemCheckboxState.Unchecked;
     }
 
-    private createTooltip(): vscode.MarkdownString {
+    private createTooltip(dependency?: DependencyStatus): vscode.MarkdownString {
         const details: TooltipDetail[] = [
             { label: 'Job ID', value: this.job.jobId },
             { label: 'State', value: getStateDescription(this.job.state) },
@@ -173,7 +147,10 @@ export class SlurmJobItem extends vscode.TreeItem {
                     { label: 'Reason code', value: reasonInfo.code },
                 );
             }
-            details.push({ label: 'Est. start', value: formatStartTime(this.job.startTime) });
+            const category = getJobStatusCategory(this.job, dependency);
+            if (category !== 'held' && category !== 'neverRuns') {
+                details.push({ label: 'Est. start', value: formatStartTime(this.job.startTime) });
+            }
 
             // The priority breakdown is what actually answers "why is this job
             // still queued" for jobs waiting on Priority.
@@ -387,6 +364,23 @@ class MessageItem extends vscode.TreeItem {
 }
 
 /**
+ * Header row showing the active search filter and match count; clicking edits it.
+ */
+class SearchFilterItem extends vscode.TreeItem {
+    constructor(query: string, matchingJobs: number, totalJobs: number) {
+        super(`Filter: "${query}"`, vscode.TreeItemCollapsibleState.None);
+        this.iconPath = new vscode.ThemeIcon('filter');
+        this.description = formatSearchMatchSummary(matchingJobs, totalJobs);
+        this.tooltip = 'Click to edit search filter';
+        this.contextValue = 'slurmJobsSearchFilter';
+        this.command = {
+            command: 'slurmJobs.search',
+            title: 'Edit Search',
+        };
+    }
+}
+
+/**
  * Header row with the GPUs the user's running jobs hold, so they can see how
  * much of the cluster they are using.
  */
@@ -460,6 +454,14 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
         this.refreshGate.refresh();
     }
 
+    /**
+     * Re-render the tree from cached data without re-querying Slurm
+     * (e.g. after clearing checkbox selections).
+     */
+    rerender(): void {
+        this._onDidChangeTreeData.fire();
+    }
+
     private reload(): void {
         this.cachedJobs = [];
         this.cachedMaintenanceWindows = [];
@@ -474,7 +476,8 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
      * Set search filter and refresh
      */
     setSearchFilter(filter: string): void {
-        this.searchFilter = filter.toLowerCase();
+        this.searchFilter = filter.trim();
+        void vscode.commands.executeCommand('setContext', 'slurmJobs.hasSearchFilter', Boolean(this.searchFilter));
         this._onDidChangeTreeData.fire();
     }
 
@@ -483,6 +486,7 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
      */
     clearSearchFilter(): void {
         this.searchFilter = '';
+        void vscode.commands.executeCommand('setContext', 'slurmJobs.hasSearchFilter', false);
         this._onDidChangeTreeData.fire();
     }
 
@@ -510,13 +514,9 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
             return this.cachedJobs;
         }
 
-        return this.cachedJobs.filter(job => {
-            const reasonInfo = getPendingReasonInfo(job.pendingReason);
-            return job.name.toLowerCase().includes(this.searchFilter) ||
-                job.jobId.toLowerCase().includes(this.searchFilter) ||
-                reasonInfo?.code.toLowerCase().includes(this.searchFilter) ||
-                reasonInfo?.label.toLowerCase().includes(this.searchFilter);
-        });
+        return this.cachedJobs.filter(job =>
+            matchesActiveJobSearch(job, this.searchFilter, this.cachedDependencies?.describe(job)),
+        );
     }
 
     getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
@@ -582,6 +582,7 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
                             this.checkedJobIds.delete(checkedId);
                         }
                     }
+                    void vscode.commands.executeCommand('setContext', 'slurmJobs.hasCheckedJobs', this.checkedJobIds.size > 0);
                 }
             }
 
@@ -628,43 +629,42 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
             // All of the user's jobs, whatever the search shows
             const gpuUsageItem = new UserGpuUsageItem(summarizeRunningGpus(this.cachedJobs));
 
-            if (filteredJobs.length === 0 && this.searchFilter) {
-                void vscode.commands.executeCommand('setContext', 'slurmJobs.hasNeverRunJobs', false);
+            const hasSearchFilter = Boolean(this.searchFilter);
+            const searchFilterItem = hasSearchFilter
+                ? new SearchFilterItem(
+                    this.searchFilter,
+                    countJobsBestEffort(filteredJobs.map(job => job.jobId)),
+                    countJobsBestEffort(this.cachedJobs.map(job => job.jobId)),
+                )
+                : null;
+
+            if (filteredJobs.length === 0 && searchFilterItem) {
                 const items: vscode.TreeItem[] = [];
                 if (maintenanceItem) { items.push(maintenanceItem); }
                 items.push(gpuUsageItem);
                 if (fairShareItem) { items.push(fairShareItem); }
-                items.push(new MessageItem(`No jobs matching "${this.searchFilter}"`, 'search'));
+                items.push(searchFilterItem);
                 return items;
             }
 
             // Create category items
             const categories: vscode.TreeItem[] = [];
 
-            // Add maintenance warning, GPUs in use and fair share at the top
+            // Add maintenance warning, GPUs in use, fair share, and active search filter at the top
             if (maintenanceItem) { categories.push(maintenanceItem); }
             categories.push(gpuUsageItem);
             if (fairShareItem) { categories.push(fairShareItem); }
+            if (searchFilterItem) { categories.push(searchFilterItem); }
 
-            let hasNeverRunJobs = false;
-            const hasSearchFilter = Boolean(this.searchFilter);
-            for (const categoryKey of ['running', 'pending', 'completing', 'other'] as StatusCategory[]) {
-                const info = CATEGORIES[categoryKey];
-                const jobsInCat = filteredJobs.filter(job =>
-                    info.states.includes(job.state)
-                );
+            const jobsByCategory = groupJobsByStatusCategory(filteredJobs, this.cachedDependencies);
+            for (const categoryKey of STATUS_CATEGORY_ORDER) {
+                const jobsInCat = jobsByCategory[categoryKey];
                 const jobCount = countJobsBestEffort(jobsInCat.map(job => job.jobId));
 
                 if (shouldShowStatusCategory(categoryKey, jobCount, hasSearchFilter)) {
-                    const item = new StatusCategoryItem(categoryKey, jobCount, jobsInCat, this.cachedDependencies);
-                    if (categoryKey === 'pending') {
-                        hasNeverRunJobs = item.neverRunJobs.length > 0;
-                    }
-                    categories.push(item);
+                    categories.push(new StatusCategoryItem(categoryKey, jobCount, jobsInCat, this.cachedDependencies));
                 }
             }
-            // Shows the Pending header's action that cancels never-run jobs (package.json `when`)
-            void vscode.commands.executeCommand('setContext', 'slurmJobs.hasNeverRunJobs', hasNeverRunJobs);
 
             return categories;
         } catch (error) {
@@ -678,10 +678,7 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
     private getCategoryChildren(category: StatusCategoryItem): vscode.TreeItem[] {
         // The category's own jobs, not the cache: a refresh asked for while it loaded
         // may have dropped the cache by the time VS Code asks for its children
-        const jobs = [...(category.jobs ?? [])];
-
-        // Sort jobs by job ID (descending - newest first)
-        jobs.sort((a, b) => parseInt(b.jobId) - parseInt(a.jobId));
+        const jobs = sortCategoryJobs(category.category, category.jobs ?? []);
 
         return jobs.map(job => new SlurmJobItem(
             job,
@@ -738,8 +735,11 @@ export class SlurmJobProvider implements vscode.TreeDataProvider<vscode.TreeItem
                 children.push(new JobDetailItem('Reason Code', reasonInfo.code, 'symbol-key'));
             }
 
-            const startTime = formatStartTime(job.startTime);
-            children.push(new JobDetailItem('Est. Start', startTime, 'calendar'));
+            const category = getJobStatusCategory(job, this.cachedDependencies?.describe(job));
+            if (category !== 'held' && category !== 'neverRuns') {
+                const startTime = formatStartTime(job.startTime);
+                children.push(new JobDetailItem('Est. Start', startTime, 'calendar'));
+            }
         }
 
         // Show dependency info for any job that has dependencies

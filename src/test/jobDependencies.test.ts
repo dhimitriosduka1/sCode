@@ -162,6 +162,20 @@ describe('QueueDependencies.describe', () => {
         assert.deepEqual(new QueueDependencies([stuck]).describe(stuck), { kind: 'never', failed: [], succeeded: [], waitsOn: [] });
     });
 
+    // Slurm leaves a held job's dependency as (unfulfilled) until released, even
+    // when another job in the queue already has the exact same condition marked (failed)
+    it('recognizes a held job\'s dependency as failed when another job already proved that condition failed', () => {
+        const failed = job('1007', 'eval', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const heldSame = job('1008', 'held-eval', { dependency: 'afterok:998(unfulfilled)', pendingReason: 'JobHeldUser' });
+        const heldOtherType = job('1009', 'held-cleanup', { dependency: 'afterany:998(unfulfilled)', pendingReason: 'JobHeldUser' });
+        const failedArrayTask = job('1010', 'task-check', { dependency: 'afterok:999_3(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const heldWholeArray = job('1011', 'held-agg', { dependency: 'afterok:999_*(unfulfilled)', pendingReason: 'JobHeldUser' });
+        const queue = new QueueDependencies([failed, heldSame, heldOtherType, failedArrayTask, heldWholeArray]);
+        assert.deepEqual(queue.describe(heldSame), { kind: 'never', failed: ['998'], succeeded: [], waitsOn: [] });
+        assert.deepEqual(queue.describe(heldOtherType), { kind: 'waiting', jobs: ['998'], anyOf: false });
+        assert.deepEqual(queue.describe(heldWholeArray), { kind: 'never', failed: ['999'], succeeded: [], waitsOn: [] });
+    });
+
     it('has nothing to say about running jobs or jobs without a dependency', () => {
         const queued = job('1005', 'eval', { pendingReason: 'Priority' });
         const queue = new QueueDependencies([trainA, queued]);
@@ -346,5 +360,196 @@ describe('pendingRowCancelIds', () => {
         const queue = new QueueDependencies([grouped, single]);
         assert.deepEqual(queue.pendingRowCancelIds([grouped]), ['500_[1-3%2]']);
         assert.deepEqual(queue.pendingRowCancelIds([grouped, single]), ['500']);
+    });
+});
+
+describe('array tasks inside compressed rows', () => {
+    // 200_4 can never run; tasks 0-3 still can, listed together as 200_[0-3]
+    const parents = [
+        job('200_[0-3]', 'train', { pendingReason: 'Priority' }),
+        job('200_4', 'train', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' }),
+    ];
+
+    it('pairs an aftercorr task with its own index inside a compressed parent row', () => {
+        const child = job('300_1', 'eval', { dependency: 'aftercorr:200(unfulfilled)' });
+        const childStar = job('300_2', 'eval', { dependency: 'aftercorr:200_*(unfulfilled)' });
+        const stuck = job('300_4', 'eval', { dependency: 'aftercorr:200(unfulfilled)' });
+        const queue = new QueueDependencies([...parents, child, childStar, stuck]);
+        assert.deepEqual(queue.describe(child), { kind: 'waiting', jobs: ['train (200)'], anyOf: false });
+        assert.deepEqual(queue.describe(childStar), { kind: 'waiting', jobs: ['train (200)'], anyOf: false });
+        assert.equal(queue.describe(stuck)?.kind, 'never');
+        assert.deepEqual(ids(queue.neverRunCancelPlan([parents[1], stuck]).cancel), ['200_4', '300_4']);
+    });
+
+    it('leaves a compressed aftercorr row runnable while some of its partners can run', () => {
+        const child = job('300_[1-4]', 'eval', { dependency: 'aftercorr:200(unfulfilled)' });
+        assert.equal(new QueueDependencies([...parents, child]).describe(child)?.kind, 'waiting');
+    });
+
+    it('marks a compressed aftercorr row never-run when every partner task is stuck', () => {
+        const allStuck = job('200_[0-4]', 'train', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const child = job('300_[1-4]', 'eval', { dependency: 'aftercorr:200(unfulfilled)' });
+        assert.equal(new QueueDependencies([allStuck, child]).describe(child)?.kind, 'never');
+    });
+
+    it('finds a job waiting on a specific task inside a stuck compressed row', () => {
+        const blocked = job('200_[0-3]', 'train', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const child = job('301', 'eval', { dependency: 'afterok:200_1(unfulfilled)' });
+        assert.equal(new QueueDependencies([blocked, child]).describe(child)?.kind, 'never');
+    });
+
+    it('treats aftercorr on a non-array parent the same as afterok in strandedByCancel', () => {
+        const parent = job('100', 'train');
+        const child = job('101', 'eval', { dependency: 'aftercorr:100(unfulfilled)' });
+        const queue = new QueueDependencies([parent, child]);
+        assert.deepEqual(ids(queue.strandedByCancel(readCancelTarget('100'))), ['101']);
+    });
+
+    it('offers only the matching aftercorr task when cancelling one task of a parent array', () => {
+        const queue = new QueueDependencies([
+            job('200_1', 'train', { pendingReason: 'JobHeldUser' }),
+            job('200_[2-3]', 'train', { pendingReason: 'Priority' }),
+            job('300_1', 'eval', { dependency: 'aftercorr:200(unfulfilled)' }),
+            job('300_[2-3]', 'eval', { dependency: 'aftercorr:200(unfulfilled)' }),
+        ]);
+        assert.deepEqual(ids(queue.strandedByCancel(readCancelTarget('200_1'))), ['300_1']);
+    });
+});
+
+describe('static never-run reasons and circular dependencies', () => {
+    it('marks static non-dependency reasons as never-run and propagates down dependency chains', () => {
+        const deletedRes = job('100', 'prep', { pendingReason: 'ReservationDeleted' });
+        const child = job('101', 'train', { dependency: 'afterok:100(unfulfilled)' });
+        const queue = new QueueDependencies([deletedRes, child]);
+
+        assert.deepEqual(queue.describe(deletedRes), {
+            kind: 'never',
+            failed: [],
+            succeeded: [],
+            waitsOn: [],
+            reason: 'ReservationDeleted',
+        });
+        assert.deepEqual(queue.describe(child), {
+            kind: 'never',
+            failed: [],
+            succeeded: [],
+            waitsOn: ['prep (100)'],
+        });
+    });
+
+    it('leaves dynamic and transient Slurm reasons out of never-run', () => {
+        const transientReasons = [
+            'Priority',
+            'Resources',
+            'PartitionNodeLimit',
+            'PartitionCpuLimit',
+            'ReqNodeNotAvail',
+            'Constraints',
+            'AssocGrpCpuLimit',
+            'AssocMaxJobsLimit',
+            'QOSMaxCpuPerUserLimit',
+            'QOSMaxJobsPerUserLimit',
+            'MaxCpuPerAccount',
+            'QOSJobLimit',
+        ];
+        const jobs = transientReasons.map((reason, idx) => job(String(1000 + idx), `job-${idx}`, { pendingReason: reason }));
+        const queue = new QueueDependencies(jobs);
+        for (const item of jobs) {
+            assert.equal(queue.describe(item), undefined, `Expected ${item.pendingReason} to stay runnable`);
+        }
+    });
+
+    it('detects circular dependencies and self-dependencies while leaving ? escape hatches alone', () => {
+        const a = job('100', 'step-a', { dependency: 'afterok:101(unfulfilled)' });
+        const b = job('101', 'step-b', { dependency: 'afterok:100(unfulfilled)' });
+        const downstream = job('102', 'step-c', { dependency: 'afterok:101(unfulfilled)' });
+        const cycleQueue = new QueueDependencies([a, b, downstream]);
+        assert.deepEqual(cycleQueue.describe(a), {
+            kind: 'never',
+            failed: [],
+            succeeded: [],
+            waitsOn: ['step-b (101)'],
+            circular: true,
+        });
+        assert.deepEqual(cycleQueue.describe(b), {
+            kind: 'never',
+            failed: [],
+            succeeded: [],
+            waitsOn: ['step-a (100)'],
+            circular: true,
+        });
+        assert.equal(cycleQueue.describe(downstream)?.kind, 'never');
+
+        // Self-dependency
+        const selfDep = job('200', 'self', { dependency: 'afterok:200(unfulfilled)' });
+        assert.equal(new QueueDependencies([selfDep]).describe(selfDep)?.kind, 'never');
+
+        // Escape hatch via ? to a running job breaks the deadlock
+        const running = job('300', 'runner');
+        const escapeA = job('301', 'alt-a', { dependency: 'afterok:302(unfulfilled)?afterok:300(unfulfilled)' });
+        const escapeB = job('302', 'alt-b', { dependency: 'afterok:301(unfulfilled)' });
+        const escapeQueue = new QueueDependencies([running, escapeA, escapeB]);
+        assert.equal(escapeQueue.describe(escapeA)?.kind, 'waiting');
+        assert.equal(escapeQueue.describe(escapeB)?.kind, 'waiting');
+
+        // Job waiting on another user's job (absent from queue) is NOT circular
+        const external = job('400', 'ext', { dependency: 'afterok:99999(unfulfilled)' });
+        assert.equal(new QueueDependencies([external]).describe(external)?.kind, 'waiting');
+    });
+});
+
+describe('QueueDependencies.neverRunCancelPlan', () => {
+    it('keeps afterany, afternotok, after, afterburstbuffer, and singleton jobs unblocked by cancelling', () => {
+        const blocked = job('100', 'train', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const report = job('101', 'report', { dependency: 'afterok:100(unfulfilled)' });
+        const cleanup = job('102', 'cleanup', { dependency: 'afterany:100(unfulfilled)' });
+        const onFail = job('103', 'on-fail', { dependency: 'afternotok:100(unfulfilled)' });
+        const onStart = job('104', 'on-start', { dependency: 'after:100+5(unfulfilled)' });
+        const bb = job('105', 'bb', { dependency: 'afterburstbuffer:100(unfulfilled)' });
+        const nextSingleton = job('106', 'train', { dependency: 'singleton(unfulfilled)' });
+        const notify = job('107', 'notify', { dependency: 'afterok:102(unfulfilled)' });
+        const all = [blocked, report, cleanup, onFail, onStart, bb, nextSingleton, notify];
+        const queue = new QueueDependencies(all);
+
+        for (const item of all) {
+            assert.equal(queue.describe(item)?.kind, 'never', `${item.name} should be never-run while 100 sits stuck`);
+        }
+
+        const plan = queue.neverRunCancelPlan(all);
+        assert.deepEqual(ids(plan.cancel), ['100', '101']);
+        assert.deepEqual(ids(plan.freed), ['102', '103', '104', '105', '106', '107']);
+    });
+
+    it('cancels static never-run jobs and their afterok children while keeping afterany children', () => {
+        const bad = job('100', 'bad-res', { pendingReason: 'ReservationDeleted' });
+        const depOk = job('101', 'dep-ok', { dependency: 'afterok:100(unfulfilled)' });
+        const depAny = job('102', 'dep-any', { dependency: 'afterany:100(unfulfilled)' });
+        const queue = new QueueDependencies([bad, depOk, depAny]);
+
+        const plan = queue.neverRunCancelPlan([bad, depOk, depAny]);
+        assert.deepEqual(ids(plan.cancel), ['100', '101']);
+        assert.deepEqual(ids(plan.freed), ['102']);
+    });
+
+    it('cancels a circular dependency core while keeping downstream afterany jobs', () => {
+        const a = job('100', 'step-a', { dependency: 'afterok:101(unfulfilled)' });
+        const b = job('101', 'step-b', { dependency: 'afterok:100(unfulfilled)' });
+        const cleanup = job('102', 'cleanup', { dependency: 'afterany:100(unfulfilled)' });
+        const queue = new QueueDependencies([a, b, cleanup]);
+
+        const plan = queue.neverRunCancelPlan([a, b, cleanup]);
+        assert.deepEqual(ids(plan.cancel), ['100', '101']);
+        assert.deepEqual(ids(plan.freed), ['102']);
+    });
+
+    it('cancels a filtered subset row when its stuck predecessor is not in the selected rows', () => {
+        const blocked = job('100', 'train', { dependency: 'afterok:998(failed)', pendingReason: 'DependencyNeverSatisfied' });
+        const cleanup = job('101', 'cleanup', { dependency: 'afterany:100(unfulfilled)' });
+        const queue = new QueueDependencies([blocked, cleanup]);
+
+        // Only cleanup is selected (e.g. search filtered out 100), so 100 is not being cancelled
+        const plan = queue.neverRunCancelPlan([cleanup]);
+        assert.deepEqual(ids(plan.cancel), ['101']);
+        assert.deepEqual(ids(plan.freed), []);
     });
 });

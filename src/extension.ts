@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SlurmJobProvider, SlurmJobItem, StatusCategoryItem, neverRunsDecorationProvider } from './slurmJobProvider';
+import { SlurmJobProvider, SlurmJobItem, StatusCategoryItem } from './slurmJobProvider';
 import { HistoryJobItem, JobHistoryProvider } from './jobHistoryProvider';
 import { PartitionUsageProvider } from './partitionUsageProvider';
 import { CpuPartitionUsageProvider } from './cpuPartitionUsageProvider';
@@ -15,7 +15,7 @@ import { SlurmHoverProvider, SlurmDecorationProvider } from './slurmHoverProvide
 import { SlurmScriptCompletionProvider, SLURM_SCRIPT_COMPLETION_TRIGGER_CHARACTERS } from './slurmScriptCompletionProvider';
 import { SlurmScriptDiagnostics } from './slurmScriptDiagnostics';
 import { PartitionDataStore } from './partitionDataStore';
-import { hasUnresolvedSlurmPathPlaceholders, normalizeOpenableFilePath, SlurmService, SlurmJob, getStateDescription, extractBaseJobId } from './slurmService';
+import { canUserReleaseJob, hasUnresolvedSlurmPathPlaceholders, isAdminHold, normalizeOpenableFilePath, SlurmService, SlurmJob, getStateDescription, extractBaseJobId } from './slurmService';
 import { JobPathCache } from './jobPathCache';
 import { AutoRefreshScheduler } from './autoRefreshScheduler';
 import { SubmitScriptCache } from './submitScriptCache';
@@ -33,8 +33,24 @@ import { CLUSTER_FILE_SCHEME, clusterFileUri, ClusterFileSystemProvider } from '
 import { resolveRemoteClusterPath } from './clusterLogs';
 import { RemoteFileError } from './sshConnection';
 import { SshHostsProvider } from './sshHostsProvider';
-import { describeStrandedJobs, readCancelTarget } from './jobDependencies';
-import { countJobs, countJobsBestEffort } from './jobCount';
+import { describeStrandedJobs, QueueDependencies, readCancelTarget } from './jobDependencies';
+import {
+    getJobStatusCategory,
+    groupJobsByStatusCategory,
+    partitionSafeCategoryActionRows,
+    selectCategoryActionJobs,
+    StatusCategory,
+} from './slurmJobRow';
+import {
+    ArrayTaskRange,
+    countJobs,
+    countJobsBestEffort,
+    extractRowTaskRanges,
+    formatArrayTaskJobId,
+    formatDisplayJobId,
+    readArrayTaskList,
+    validateArrayTaskInput,
+} from './jobCount';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -631,7 +647,6 @@ export function activate(context: vscode.ExtensionContext) {
         manageCheckboxStateManually: true,
     });
     slurmJobProvider.view = treeView;
-    context.subscriptions.push(vscode.window.registerFileDecorationProvider(neverRunsDecorationProvider));
 
     treeView.onDidChangeCheckboxState((e) => {
         for (const [item, state] of e.items) {
@@ -891,18 +906,19 @@ export function activate(context: vscode.ExtensionContext) {
     const searchCommand = vscode.commands.registerCommand('slurmJobs.search', async () => {
         const currentFilter = slurmJobProvider.getSearchFilter();
         const searchTerm = await vscode.window.showInputBox({
-            prompt: 'Search jobs by name or Job ID',
+            prompt: 'Search jobs by name, Job ID, state (running, held, never runs, ...), or pending reason',
             placeHolder: 'Enter search term...',
             value: currentFilter,
         });
 
         if (searchTerm !== undefined) {
-            if (searchTerm === '') {
+            const trimmed = searchTerm.trim();
+            if (trimmed === '') {
                 slurmJobProvider.clearSearchFilter();
                 vscode.window.showInformationMessage('Search filter cleared');
             } else {
-                slurmJobProvider.setSearchFilter(searchTerm);
-                vscode.window.showInformationMessage(`Filtering jobs: "${searchTerm}"`);
+                slurmJobProvider.setSearchFilter(trimmed);
+                vscode.window.showInformationMessage(`Filtering jobs: "${trimmed}"`);
             }
         }
     });
@@ -917,18 +933,19 @@ export function activate(context: vscode.ExtensionContext) {
     const searchHistoryCommand = vscode.commands.registerCommand('slurmHistory.search', async () => {
         const currentFilter = jobHistoryProvider.getSearchFilter();
         const searchTerm = await vscode.window.showInputBox({
-            prompt: 'Search Job History by name, Job ID or state (failed, timeout, ...)',
+            prompt: 'Search Job History by name, Job ID, or state (failed, timeout, ...)',
             placeHolder: 'Enter search term...',
             value: currentFilter,
         });
 
         if (searchTerm !== undefined) {
-            if (searchTerm === '') {
+            const trimmed = searchTerm.trim();
+            if (trimmed === '') {
                 jobHistoryProvider.clearSearchFilter();
                 vscode.window.showInformationMessage('Job History search filter cleared');
             } else {
-                jobHistoryProvider.setSearchFilter(searchTerm);
-                vscode.window.showInformationMessage(`Filtering Job History: "${searchTerm}"`);
+                jobHistoryProvider.setSearchFilter(trimmed);
+                vscode.window.showInformationMessage(`Filtering Job History: "${trimmed}"`);
             }
         }
     });
@@ -1127,44 +1144,50 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
 
-        const jobId = item.job.jobId;
-        const jobName = item.job.name;
+        const job: SlurmJob = item.job;
+        const jobId = job.jobId;
+        const jobName = job.name;
         const config = vscode.workspace.getConfiguration('slurmClusterManager');
         const confirmCancel = config.get<boolean>('confirmCancelJob', true);
+        const dependencies = slurmJobProvider.getQueueDependencies();
 
-        // Check if this is a job array (contains underscore)
-        const isJobArray = jobId.includes('_');
-        const jobState = item.job.state;
+        // Only compressed pending array rows (`200_[0-9%2]`) need the array-level
+        // QuickPick. Single split array tasks (`200_3`, pending/held/never-run)
+        // and running tasks (`200_0`) act directly on that single task.
+        const isCompressedPendingArray = jobId.includes('[') && job.state === 'PD';
+        const baseJobId = extractBaseJobId(jobId);
         let jobIdToCancel = jobId;
 
-        // Only show array-level cancel options for pending jobs.
-        // Running job array tasks are treated as individual jobs since
-        // they already have a specific array index assigned.
-        if (isJobArray && jobState === 'PD') {
-            // Extract base job ID (the part before the underscore)
-            const baseJobId = jobId.split('_')[0];
+        if (isCompressedPendingArray) {
+            const category = getJobStatusCategory(job, dependencies?.describe(job));
+            const rowCount = countJobsBestEffort([jobId]);
+            const displayId = formatDisplayJobId(jobId);
+            const rowOptionMeta = category === 'held'
+                ? { icon: 'lock', kind: 'held', confirmLabel: 'Cancel Held Tasks' }
+                : category === 'neverRuns'
+                    ? { icon: 'circle-slash', kind: 'never-run', confirmLabel: 'Cancel Never-Run Tasks' }
+                    : { icon: 'clock', kind: 'pending', confirmLabel: 'Cancel Pending Tasks' };
 
-            // Present options to the user
             const cancelOption = await vscode.window.showQuickPick(
                 [
                     {
-                        label: '$(clock) Cancel only pending jobs',
-                        description: `Cancel pending jobs in array ${baseJobId}, keep running ones`,
-                        value: 'pending'
+                        label: `$(${rowOptionMeta.icon}) Cancel ${rowOptionMeta.kind} tasks (${displayId})`,
+                        description: `Cancel ${rowCount} ${rowOptionMeta.kind} tasks in this row; keep other tasks in array ${baseJobId}`,
+                        value: 'row'
                     },
                     {
-                        label: '$(edit) Cancel specific job(s)',
-                        description: `Cancel specific jobs within array ${baseJobId}`,
+                        label: '$(edit) Cancel specific task(s)...',
+                        description: `Choose indices, a range, or a list within array ${baseJobId}`,
                         value: 'specific'
                     },
                     {
-                        label: '$(trash) Cancel entire job array',
-                        description: `Cancel all jobs in array ${baseJobId}`,
+                        label: `$(trash) Cancel entire job array (${baseJobId})`,
+                        description: `Cancel all running, pending, held, and never-run tasks in array ${baseJobId}`,
                         value: 'entire'
                     }
                 ],
                 {
-                    placeHolder: 'This is a job array. How would you like to cancel?',
+                    placeHolder: 'This is a job array row. How would you like to cancel?',
                     title: `Cancel Job Array: ${jobName}`
                 }
             );
@@ -1174,144 +1197,45 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             if (cancelOption.value === 'entire') {
-                // Cancel the entire job array using the base ID
                 jobIdToCancel = baseJobId;
-            } else if (cancelOption.value === 'pending') {
-                // Cancel only pending jobs in the array
+            } else if (cancelOption.value === 'row') {
                 const dependents = await confirmJobCancel(
-                    `Are you sure you want to cancel all PENDING jobs in array "${jobName}" (${baseJobId})? Running jobs will not be affected.`,
-                    'Cancel Pending',
+                    `Are you sure you want to cancel the ${rowCount} ${rowOptionMeta.kind} tasks in "${jobName}" (${displayId})? Other tasks in array ${baseJobId} will not be affected.`,
+                    rowOptionMeta.confirmLabel,
                     jobName,
-                    slurmJobProvider.getQueueDependencies()?.strandedByCancel({ base: baseJobId, whole: false }) ?? [],
+                    dependencies?.strandedByCancel(readCancelTarget(jobId)) ?? [],
                     confirmCancel,
                 );
                 if (!dependents) {
                     return;
                 }
 
-                const result = await slurmService.cancelJobByState(baseJobId, 'PENDING');
+                const cancelIds = dependencies ? dependencies.pendingRowCancelIds([job]) : [jobId];
+                const result = await slurmService.cancelPendingJobs(cancelIds);
 
                 if (result.success) {
-                    await cancelDependentsAndReport(slurmService, result.message, dependents);
+                    uncheckJobs([job, ...dependents]);
+                    await cancelDependentsAndReport(slurmService, result.message, dependents, dependencies);
                     slurmJobProvider.refresh();
+                    jobHistoryProvider.refresh();
                 } else {
                     vscode.window.showErrorMessage(result.message);
                 }
-                return; // Early return since we handled everything
+                return;
             } else {
-                // Get job array info for upper bound validation
-                const arrayInfo = await slurmService.getJobArrayInfo(baseJobId);
-                const maxArrayIndex = arrayInfo?.maxIndex;
-                const minArrayIndex = arrayInfo?.minIndex ?? 0;
-
-                // Ask for job indices with comprehensive validation
-                const rangeInput = await vscode.window.showInputBox({
-                    prompt: `Enter indices to cancel. Formats: single (3), range (0-5), step (0-10:2), or list (1,3,5)${maxArrayIndex !== undefined ? ` [Array range: ${minArrayIndex}-${maxArrayIndex}]` : ''}`,
-                    placeHolder: '3 or 0-10 or 0-20:2 or 1,3,5,7',
-                    validateInput: (value) => {
-                        // Check for single index: just a number
-                        if (/^\d+$/.test(value)) {
-                            const index = parseInt(value, 10);
-                            if (!Number.isSafeInteger(index)) {
-                                return 'Index is too large';
-                            }
-                            if (maxArrayIndex !== undefined && (index < minArrayIndex || index > maxArrayIndex)) {
-                                return `Index out of range (valid: ${minArrayIndex}-${maxArrayIndex})`;
-                            }
-                            return null;
-                        }
-
-                        // Check for comma-separated indices format: 1,3,5,7
-                        const commaPattern = /^(\d+)(,\d+)+$/;
-                        if (commaPattern.test(value)) {
-                            const indices = value.split(',').map(n => parseInt(n, 10));
-                            if (!indices.every(Number.isSafeInteger)) {
-                                return 'Index is too large';
-                            }
-
-                            // Check for duplicates
-                            const uniqueIndices = new Set(indices);
-                            if (uniqueIndices.size !== indices.length) {
-                                return 'Duplicate indices detected';
-                            }
-
-                            // Check upper bound
-                            if (maxArrayIndex !== undefined) {
-                                const outOfBounds = indices.filter(i => i < minArrayIndex || i > maxArrayIndex);
-                                if (outOfBounds.length > 0) {
-                                    return `Indices out of range (valid: ${minArrayIndex}-${maxArrayIndex}): ${outOfBounds.join(', ')}`;
-                                }
-                            }
-
-                            return null;
-                        }
-
-                        // Check for range with optional step format: start-end or start-end:step
-                        const rangeMatch = value.match(/^(\d+)-(\d+)(?::(\d+))?$/);
-                        if (!rangeMatch) {
-                            return 'Invalid format. Use: single (3), range (0-5), step (0-10:2), or list (1,3,5)';
-                        }
-
-                        const start = parseInt(rangeMatch[1], 10);
-                        const end = parseInt(rangeMatch[2], 10);
-                        const step = rangeMatch[3] ? parseInt(rangeMatch[3], 10) : 1;
-                        if (![start, end, step].every(Number.isSafeInteger)) {
-                            return 'Index or step is too large';
-                        }
-
-                        // Validate start <= end
-                        if (start > end) {
-                            return 'Start index must be less than or equal to end index';
-                        }
-
-                        // Validate step > 0
-                        if (step <= 0) {
-                            return 'Step must be a positive number';
-                        }
-
-                        // Check upper bound against actual array
-                        if (maxArrayIndex !== undefined) {
-                            if (start < minArrayIndex) {
-                                return `Start index ${start} is below array minimum (${minArrayIndex})`;
-                            }
-                            if (end > maxArrayIndex) {
-                                return `End index ${end} exceeds array maximum (${maxArrayIndex})`;
-                            }
-                        }
-
-                        return null;
-                    }
-                });
-
-                if (!rangeInput) {
-                    return; // User cancelled the input
+                const target = await promptForArrayTaskSelection(slurmService, baseJobId, 'cancel');
+                if (!target) {
+                    return;
                 }
-
-                // Check if it's a single index (no brackets needed)
-                if (/^\d+$/.test(rangeInput)) {
-                    jobIdToCancel = `${baseJobId}_${rangeInput}`;
-                } else {
-                    jobIdToCancel = `${baseJobId}_[${rangeInput}]`;
-                    const jobCount = countJobs([jobIdToCancel]);
-                    if (jobCount > 100) {
-                        const largeRangeConfirm = await vscode.window.showWarningMessage(
-                            `You are about to cancel ${jobCount} jobs. Are you sure?`,
-                            { modal: true },
-                            'Yes, Cancel All'
-                        );
-                        if (largeRangeConfirm !== 'Yes, Cancel All') {
-                            return;
-                        }
-                    }
-                }
+                jobIdToCancel = target;
             }
         }
 
         let confirmMessage: string;
-        if (isJobArray && jobIdToCancel === jobId.split('_')[0]) {
+        if (jobId.includes('_') && jobIdToCancel === baseJobId) {
             confirmMessage = `Are you sure you want to cancel the ENTIRE job array "${jobName}" (${jobIdToCancel})?`;
-        } else if (isJobArray && jobIdToCancel.includes('[')) {
-            confirmMessage = `Are you sure you want to cancel jobs "${jobName}" in range ${jobIdToCancel}?`;
+        } else if (jobIdToCancel.includes('[')) {
+            confirmMessage = `Are you sure you want to cancel jobs "${jobName}" in range ${formatDisplayJobId(jobIdToCancel)}?`;
         } else {
             confirmMessage = `Are you sure you want to cancel job "${jobName}" (${jobIdToCancel})?`;
         }
@@ -1319,23 +1243,38 @@ export function activate(context: vscode.ExtensionContext) {
             confirmMessage,
             'Cancel Job',
             jobName,
-            slurmJobProvider.getQueueDependencies()?.strandedByCancel(readCancelTarget(jobIdToCancel)) ?? [],
+            dependencies?.strandedByCancel(readCancelTarget(jobIdToCancel)) ?? [],
             confirmCancel,
         );
         if (!dependents) {
             return; // User cancelled the dialog
         }
 
-        // Cancel the job
         const result = await slurmService.cancelJob(jobIdToCancel);
 
         if (result.success) {
-            await cancelDependentsAndReport(slurmService, result.message, dependents);
-            // Refresh the job list to reflect the change
+            if (jobIdToCancel === baseJobId) {
+                uncheckJobsByBase(baseJobId);
+            } else if (jobIdToCancel === jobId) {
+                uncheckJobs([job]);
+            }
+            uncheckJobs(dependents);
+            await cancelDependentsAndReport(slurmService, result.message, dependents, dependencies);
             slurmJobProvider.refresh();
+            jobHistoryProvider.refresh();
         } else {
             vscode.window.showErrorMessage(result.message);
         }
+    });
+
+    // Register deselect all checked jobs command
+    const deselectAllJobsCommand = vscode.commands.registerCommand('slurmJobs.deselectAllJobs', () => {
+        if (checkedJobIds.size === 0) {
+            return;
+        }
+        checkedJobIds.clear();
+        void vscode.commands.executeCommand('setContext', 'slurmJobs.hasCheckedJobs', false);
+        slurmJobProvider.rerender();
     });
 
     // Register cancel all/selected jobs command (unified: cancels selected if any, otherwise all)
@@ -1397,80 +1336,234 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
-    // Register cancel all pending jobs command
-    const cancelAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelAllPendingJobs', async () => {
-        const confirmation = await vscode.window.showWarningMessage(
-            'Are you sure you want to cancel ALL your pending jobs? Running jobs will be kept.',
-            { modal: true },
-            'Cancel Pending Jobs'
-        );
+    function uncheckJobs(jobs: readonly Pick<SlurmJob, 'jobId'>[]): void {
+        let changed = false;
+        for (const job of jobs) {
+            if (checkedJobIds.delete(job.jobId)) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            void vscode.commands.executeCommand('setContext', 'slurmJobs.hasCheckedJobs', checkedJobIds.size > 0);
+        }
+    }
 
-        if (confirmation !== 'Cancel Pending Jobs') {
+    function uncheckJobsByBase(baseJobId: string): void {
+        let changed = false;
+        for (const id of [...checkedJobIds]) {
+            if (extractBaseJobId(id) === baseJobId) {
+                checkedJobIds.delete(id);
+                changed = true;
+            }
+        }
+        if (changed) {
+            void vscode.commands.executeCommand('setContext', 'slurmJobs.hasCheckedJobs', checkedJobIds.size > 0);
+        }
+    }
+
+    function warnSkippedMixedArrayRows(skipped: readonly Pick<SlurmJob, 'jobId'>[]): void {
+        if (skipped.length === 0) {
+            return;
+        }
+        const listed = skipped.map(job => formatDisplayJobId(job.jobId)).join(', ');
+        vscode.window.showWarningMessage(
+            `Skipped ${listed}: this array mixes tasks with different states. Refresh and try again.`,
+        );
+    }
+
+    async function resolveCategoryJobs(
+        category: StatusCategory,
+        item?: StatusCategoryItem,
+    ): Promise<{ jobs: SlurmJob[]; dependencies: QueueDependencies }> {
+        if (item instanceof StatusCategoryItem && item.category === category && item.jobs) {
+            return {
+                jobs: item.jobs,
+                dependencies: item.dependencies ?? new QueueDependencies(item.jobs),
+            };
+        }
+
+        const allJobs = await slurmService.getJobs();
+        const dependencies = new QueueDependencies(allJobs);
+        return {
+            jobs: groupJobsByStatusCategory(allJobs, dependencies)[category],
+            dependencies,
+        };
+    }
+
+    // Cancel pending jobs: selected subset if any Pending jobs are checked, otherwise all Pending jobs
+    const cancelAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelAllPendingJobs', async (item?: StatusCategoryItem) => {
+        const { jobs, dependencies } = await resolveCategoryJobs('pending', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const { actionable, skipped } = partitionSafeCategoryActionRows(targets);
+        warnSkippedMixedArrayRows(skipped);
+        const count = countJobsBestEffort(actionable.map(job => job.jobId));
+        if (count === 0) {
+            if (skipped.length === 0) {
+                vscode.window.showInformationMessage('No pending jobs to cancel.');
+            }
             return;
         }
 
-        const result = await slurmService.cancelAllPendingJobs();
-
-        if (result.success) {
-            vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
-            jobHistoryProvider.refresh();
-        } else {
-            vscode.window.showErrorMessage(result.message);
-        }
-    });
-
-    // Cancels the pending jobs the Pending header counts as never running: nothing
-    // else clears them, since they would wait in the queue indefinitely
-    const cancelNeverRunJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelNeverRunJobs', async (item?: StatusCategoryItem) => {
-        if (!item?.dependencies || item.neverRunJobCount === 0) {
-            return;
-        }
-
-        const count = item.neverRunJobCount;
-        const confirmLabel = count === 1 ? 'Cancel Job' : `Cancel ${count} Jobs`;
-        const confirmation = await vscode.window.showWarningMessage(
-            count === 1
-                ? 'Are you sure you want to cancel the pending job that will never run?'
-                : `Are you sure you want to cancel the ${count} pending jobs that will never run?`,
-            { modal: true },
-            confirmLabel
-        );
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Cancel Selected Job' : `Cancel ${count} Selected Jobs`)
+            : (count === 1 ? 'Cancel Pending Job' : `Cancel ${count} Pending Jobs`);
+        const message = usingSelection
+            ? (count === 1
+                ? 'Are you sure you want to cancel 1 selected pending job? Other jobs will be kept.'
+                : `Are you sure you want to cancel ${count} selected pending jobs? Other jobs will be kept.`)
+            : (count === 1
+                ? 'Are you sure you want to cancel 1 pending job? Running, held, and never-run jobs will be kept.'
+                : `Are you sure you want to cancel all ${count} pending jobs? Running, held, and never-run jobs will be kept.`);
+        const confirmation = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
 
         if (confirmation !== confirmLabel) {
             return;
         }
 
-        const result = await slurmService.cancelPendingJobs(item.dependencies.pendingRowCancelIds(item.neverRunJobs));
-        // After a failure too: scancel still cancels the rest when one of the jobs is already gone
+        const result = await slurmService.cancelPendingJobs(dependencies.pendingRowCancelIds(actionable));
+        uncheckJobs(actionable);
         slurmJobProvider.refresh();
         jobHistoryProvider.refresh();
 
         if (result.success) {
-            vscode.window.showInformationMessage(`Cancelled ${count} job${count === 1 ? '' : 's'} that would never run.`);
+            vscode.window.showInformationMessage(`Cancelled ${count} pending job${count === 1 ? '' : 's'}.`);
         } else {
             vscode.window.showErrorMessage(result.message);
         }
     });
 
-    // Register cancel all running jobs command
-    const cancelAllRunningJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelAllRunningJobs', async () => {
-        const confirmation = await vscode.window.showWarningMessage(
-            'Are you sure you want to cancel ALL your running jobs? Pending jobs will be kept.',
-            { modal: true },
-            'Cancel Running Jobs'
-        );
-
-        if (confirmation !== 'Cancel Running Jobs') {
+    // Cancel held jobs: selected subset if any Held jobs are checked, otherwise all Held jobs
+    const cancelAllHeldJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelAllHeldJobs', async (item?: StatusCategoryItem) => {
+        const { jobs, dependencies } = await resolveCategoryJobs('held', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const { actionable, skipped } = partitionSafeCategoryActionRows(targets);
+        warnSkippedMixedArrayRows(skipped);
+        const count = countJobsBestEffort(actionable.map(job => job.jobId));
+        if (count === 0) {
+            if (skipped.length === 0) {
+                vscode.window.showInformationMessage('No held jobs to cancel.');
+            }
             return;
         }
 
-        const result = await slurmService.cancelAllRunningJobs();
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Cancel Selected Job' : `Cancel ${count} Selected Jobs`)
+            : (count === 1 ? 'Cancel Held Job' : `Cancel ${count} Held Jobs`);
+        const message = usingSelection
+            ? (count === 1
+                ? 'Are you sure you want to cancel 1 selected held job? Other jobs will be kept.'
+                : `Are you sure you want to cancel ${count} selected held jobs? Other jobs will be kept.`)
+            : (count === 1
+                ? 'Are you sure you want to cancel 1 held job? Other jobs will be kept.'
+                : `Are you sure you want to cancel all ${count} held jobs? Other jobs will be kept.`);
+        const confirmation = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
+
+        if (confirmation !== confirmLabel) {
+            return;
+        }
+
+        const result = await slurmService.cancelPendingJobs(dependencies.pendingRowCancelIds(actionable));
+        uncheckJobs(actionable);
+        slurmJobProvider.refresh();
+        jobHistoryProvider.refresh();
 
         if (result.success) {
-            vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
-            jobHistoryProvider.refresh();
+            vscode.window.showInformationMessage(`Cancelled ${count} held job${count === 1 ? '' : 's'}.`);
+        } else {
+            vscode.window.showErrorMessage(result.message);
+        }
+    });
+
+    // Cancel Never Runs jobs: selected subset if any Never Runs jobs are checked,
+    // otherwise all Never Runs jobs; keeps any downstream jobs (`afterany`,
+    // `afternotok`, `after`, etc.) that cancelling the stuck predecessors unblocks
+    const cancelNeverRunJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelNeverRunJobs', async (item?: StatusCategoryItem) => {
+        const { jobs, dependencies } = await resolveCategoryJobs('neverRuns', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const { actionable, skipped } = partitionSafeCategoryActionRows(targets);
+        warnSkippedMixedArrayRows(skipped);
+        const plan = dependencies.neverRunCancelPlan(actionable);
+        const count = countJobsBestEffort(plan.cancel.map(job => job.jobId));
+        if (count === 0) {
+            if (!item && skipped.length === 0) {
+                vscode.window.showInformationMessage('No jobs that will never run to cancel.');
+            }
+            return;
+        }
+
+        const freedCount = countJobsBestEffort(plan.freed.map(job => job.jobId));
+        const freedScope = usingSelection ? 'selected' : 'in the group';
+        const freedNote = freedCount === 0
+            ? ''
+            : freedCount === 1
+                ? ` 1 other ${usingSelection ? 'selected job' : 'job in the group'} will be able to run once cancelled, so it will be kept.`
+                : ` ${freedCount} other ${usingSelection ? 'selected jobs' : `jobs ${freedScope}`} will be able to run once cancelled, so they will be kept.`;
+
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Cancel Selected Job' : `Cancel ${count} Selected Jobs`)
+            : (count === 1 ? 'Cancel Job' : `Cancel ${count} Jobs`);
+        const baseMessage = usingSelection
+            ? (count === 1
+                ? 'Are you sure you want to cancel 1 selected job that will never run?'
+                : `Are you sure you want to cancel ${count} selected jobs that will never run?`)
+            : (count === 1
+                ? 'Are you sure you want to cancel the job that will never run?'
+                : `Are you sure you want to cancel all ${count} jobs that will never run?`);
+        const confirmation = await vscode.window.showWarningMessage(baseMessage + freedNote, { modal: true }, confirmLabel);
+
+        if (confirmation !== confirmLabel) {
+            return;
+        }
+
+        const result = await slurmService.cancelPendingJobs(dependencies.pendingRowCancelIds(plan.cancel));
+        // After a failure too: scancel still cancels the rest when one of the jobs is already gone
+        uncheckJobs(actionable);
+        slurmJobProvider.refresh();
+        jobHistoryProvider.refresh();
+
+        if (result.success) {
+            const unblockedSuffix = freedCount > 0 ? ` (${freedCount} unblocked)` : '';
+            vscode.window.showInformationMessage(
+                `Cancelled ${count} job${count === 1 ? '' : 's'} that would never run${unblockedSuffix}.`,
+            );
+        } else {
+            vscode.window.showErrorMessage(result.message);
+        }
+    });
+
+    // Cancel running jobs: selected subset if any Running jobs are checked, otherwise all Running jobs
+    const cancelAllRunningJobsCommand = vscode.commands.registerCommand('slurmJobs.cancelAllRunningJobs', async (item?: StatusCategoryItem) => {
+        const { jobs } = await resolveCategoryJobs('running', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const count = countJobsBestEffort(targets.map(job => job.jobId));
+        if (count === 0) {
+            vscode.window.showInformationMessage('No running jobs to cancel.');
+            return;
+        }
+
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Cancel Selected Job' : `Cancel ${count} Selected Jobs`)
+            : (count === 1 ? 'Cancel Running Job' : `Cancel ${count} Running Jobs`);
+        const message = usingSelection
+            ? (count === 1
+                ? 'Are you sure you want to cancel 1 selected running job? Other jobs will be kept.'
+                : `Are you sure you want to cancel ${count} selected running jobs? Other jobs will be kept.`)
+            : (count === 1
+                ? 'Are you sure you want to cancel 1 running job? Other jobs will be kept.'
+                : `Are you sure you want to cancel all ${count} running jobs? Other jobs will be kept.`);
+        const confirmation = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
+
+        if (confirmation !== confirmLabel) {
+            return;
+        }
+
+        const result = await slurmService.cancelJobs(targets.map(job => job.jobId));
+        uncheckJobs(targets);
+        slurmJobProvider.refresh();
+        jobHistoryProvider.refresh();
+
+        if (result.success) {
+            vscode.window.showInformationMessage(`Cancelled ${count} running job${count === 1 ? '' : 's'}.`);
         } else {
             vscode.window.showErrorMessage(result.message);
         }
@@ -1774,80 +1867,176 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
-    // Register hold job command
-    const holdJobCommand = vscode.commands.registerCommand('slurmJobs.holdJob', async (item: any) => {
+    async function updateJobHold(item: any, action: 'hold' | 'release'): Promise<void> {
         if (!item?.job?.jobId) {
             vscode.window.showWarningMessage('No job selected');
             return;
         }
 
-        const jobId = item.job.jobId;
-        const result = await slurmService.holdJob(jobId);
+        const job: SlurmJob = item.job;
+        const jobId = job.jobId;
+        const verb = action === 'hold' ? 'Hold' : 'Release';
+        let targetId = jobId;
+
+        // Compressed array rows (`200_[0-9%2]`) let the user act on this row or
+        // pick specific task indices; single tasks (`200_3`) and plain jobs act directly.
+        if (jobId.includes('[')) {
+            const baseJobId = extractBaseJobId(jobId);
+            const rowCount = countJobsBestEffort([jobId]);
+            const displayId = formatDisplayJobId(jobId);
+            const icon = action === 'hold' ? 'lock' : 'unlock';
+            const stateWord = action === 'hold' ? 'pending' : 'held';
+            const choice = await vscode.window.showQuickPick(
+                [
+                    {
+                        label: `$(${icon}) ${verb} these tasks (${displayId})`,
+                        description: `${verb} all ${rowCount} ${stateWord} tasks in this row`,
+                        value: 'row',
+                    },
+                    {
+                        label: `$(edit) ${verb} specific task(s)...`,
+                        description: `Choose indices, a range, or a list from ${displayId}`,
+                        value: 'specific',
+                    },
+                ],
+                {
+                    title: `${verb} Job Array: ${job.name}`,
+                    placeHolder: `Choose which tasks to ${action}`,
+                },
+            );
+            if (!choice) {
+                return;
+            }
+            if (choice.value === 'specific') {
+                const allowedRanges = extractRowTaskRanges(jobId);
+                const allowedLabel = readArrayTaskList(jobId);
+                const picked = await promptForArrayTaskSelection(slurmService, baseJobId, action, {
+                    allowedRanges,
+                    allowedLabel,
+                });
+                if (!picked) {
+                    return;
+                }
+                targetId = picked;
+            }
+        }
+
+        const result = action === 'hold'
+            ? await slurmService.holdJob(targetId)
+            : await slurmService.releaseJob(targetId);
+
         if (result.success) {
+            if (targetId === jobId) {
+                uncheckJobs([job]);
+            }
             vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
         } else {
             vscode.window.showErrorMessage(result.message);
         }
-    });
+        // Always refresh: scontrol can partially succeed when task states change mid-request
+        slurmJobProvider.refresh();
+    }
+
+    // Register hold job command
+    const holdJobCommand = vscode.commands.registerCommand('slurmJobs.holdJob', (item: any) => updateJobHold(item, 'hold'));
 
     // Register release job command
-    const releaseJobCommand = vscode.commands.registerCommand('slurmJobs.releaseJob', async (item: any) => {
-        if (!item?.job?.jobId) {
-            vscode.window.showWarningMessage('No job selected');
+    const releaseJobCommand = vscode.commands.registerCommand('slurmJobs.releaseJob', (item: any) => updateJobHold(item, 'release'));
+
+    // Hold pending jobs: selected subset if any Pending jobs are checked, otherwise all Pending jobs
+    const holdAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.holdAllPendingJobs', async (item?: StatusCategoryItem) => {
+        const { jobs } = await resolveCategoryJobs('pending', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const { actionable, skipped } = partitionSafeCategoryActionRows(targets);
+        warnSkippedMixedArrayRows(skipped);
+        const count = countJobsBestEffort(actionable.map(job => job.jobId));
+        if (count === 0) {
+            if (skipped.length === 0) {
+                vscode.window.showInformationMessage('No pending jobs to hold.');
+            }
             return;
         }
 
-        const jobId = item.job.jobId;
-        const result = await slurmService.releaseJob(jobId);
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Hold Selected Job' : `Hold ${count} Selected Jobs`)
+            : (count === 1 ? 'Hold Pending Job' : `Hold ${count} Pending Jobs`);
+        const message = usingSelection
+            ? (count === 1
+                ? 'Are you sure you want to hold 1 selected pending job?'
+                : `Are you sure you want to hold ${count} selected pending jobs?`)
+            : (count === 1
+                ? 'Are you sure you want to hold 1 pending job?'
+                : `Are you sure you want to hold all ${count} pending jobs?`);
+        const confirmation = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
+
+        if (confirmation !== confirmLabel) {
+            return;
+        }
+
+        const result = await slurmService.holdPendingJobs(actionable);
         if (result.success) {
+            uncheckJobs(actionable);
             vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
         } else {
             vscode.window.showErrorMessage(result.message);
         }
+        slurmJobProvider.refresh();
     });
 
-    // Register hold all pending jobs command
-    const holdAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.holdAllPendingJobs', async () => {
-        const confirmation = await vscode.window.showWarningMessage(
-            'Are you sure you want to hold ALL your pending jobs?',
-            { modal: true },
-            'Hold Pending Jobs'
+    // Release held jobs: selected subset if any Held jobs are checked, otherwise all user-releasable Held jobs
+    const releaseAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.releaseAllPendingJobs', async (item?: StatusCategoryItem) => {
+        const { jobs } = await resolveCategoryJobs('held', item);
+        const { targets, usingSelection } = selectCategoryActionJobs(jobs, checkedJobIds);
+        const { actionable, skipped } = partitionSafeCategoryActionRows(targets);
+        warnSkippedMixedArrayRows(skipped);
+        const releasable = actionable.filter(job => canUserReleaseJob(job.pendingReason));
+        const adminHeldCount = countJobsBestEffort(
+            actionable.filter(job => isAdminHold(job.pendingReason)).map(job => job.jobId),
         );
+        const count = countJobsBestEffort(releasable.map(job => job.jobId));
 
-        if (confirmation !== 'Hold Pending Jobs') {
+        if (count === 0) {
+            if (adminHeldCount > 0) {
+                vscode.window.showWarningMessage(
+                    usingSelection
+                        ? (adminHeldCount === 1
+                            ? 'The selected held job is held by an administrator, so only an administrator can release it.'
+                            : 'The selected held jobs are held by an administrator, so only an administrator can release them.')
+                        : 'Held jobs are held by an administrator, so only an administrator can release them.',
+                );
+            } else if (skipped.length === 0) {
+                vscode.window.showInformationMessage('No held jobs to release.');
+            }
             return;
         }
 
-        const result = await slurmService.holdAllPendingJobs();
-        if (result.success) {
-            vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
-        } else {
-            vscode.window.showErrorMessage(result.message);
-        }
-    });
+        const confirmLabel = usingSelection
+            ? (count === 1 ? 'Release Selected Job' : `Release ${count} Selected Jobs`)
+            : (count === 1 ? 'Release Held Job' : `Release ${count} Held Jobs`);
+        const adminSuffix = adminHeldCount > 0
+            ? ` (${adminHeldCount} admin-held ${adminHeldCount === 1 ? 'job' : 'jobs'} will remain held.)`
+            : '';
+        const message = usingSelection
+            ? (count === 1
+                ? `Are you sure you want to release 1 selected held job?${adminSuffix}`
+                : `Are you sure you want to release ${count} selected held jobs?${adminSuffix}`)
+            : (count === 1
+                ? `Are you sure you want to release 1 held job?${adminSuffix}`
+                : `Are you sure you want to release all ${count} held jobs?${adminSuffix}`);
+        const confirmation = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
 
-    // Register release all pending jobs command
-    const releaseAllPendingJobsCommand = vscode.commands.registerCommand('slurmJobs.releaseAllPendingJobs', async () => {
-        const confirmation = await vscode.window.showWarningMessage(
-            'Are you sure you want to release ALL your held pending jobs?',
-            { modal: true },
-            'Release Pending Jobs'
-        );
-
-        if (confirmation !== 'Release Pending Jobs') {
+        if (confirmation !== confirmLabel) {
             return;
         }
 
-        const result = await slurmService.releaseAllPendingJobs();
+        const result = await slurmService.releaseHeldJobs(releasable);
         if (result.success) {
+            uncheckJobs(actionable);
             vscode.window.showInformationMessage(result.message);
-            slurmJobProvider.refresh();
         } else {
             vscode.window.showErrorMessage(result.message);
         }
+        slurmJobProvider.refresh();
     });
 
     // Register update job dependency command
@@ -1878,7 +2067,7 @@ export function activate(context: vscode.ExtensionContext) {
                     }
                 ],
                 {
-                    placeHolder: `Job "${jobName}" (${baseJobId}) — current dependency: ${currentDependency}`,
+                    placeHolder: `Job "${jobName}" (${formatDisplayJobId(jobId)}) — current dependency: ${currentDependency}`,
                     title: 'Update Job Dependency'
                 }
             );
@@ -1943,8 +2132,10 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(setPartitionRefreshIntervalCommand);
     context.subscriptions.push(configChangeListener);
     context.subscriptions.push(cancelJobCommand);
+    context.subscriptions.push(deselectAllJobsCommand);
     context.subscriptions.push(cancelAllJobsCommand);
     context.subscriptions.push(cancelAllPendingJobsCommand);
+    context.subscriptions.push(cancelAllHeldJobsCommand);
     context.subscriptions.push(cancelNeverRunJobsCommand);
     context.subscriptions.push(cancelAllRunningJobsCommand);
     context.subscriptions.push(submitJobCommand);
@@ -2027,20 +2218,75 @@ async function confirmJobCancel(
     return choice === alone ? [] : undefined;
 }
 
+async function promptForArrayTaskSelection(
+    slurmService: SlurmService,
+    baseJobId: string,
+    action: 'cancel' | 'hold' | 'release',
+    rowScope?: { allowedRanges?: readonly ArrayTaskRange[]; allowedLabel?: string },
+): Promise<string | undefined> {
+    const hasRowScope = Boolean(rowScope?.allowedRanges && rowScope.allowedRanges.length > 0);
+    const bounds = hasRowScope ? undefined : await slurmService.getJobArrayInfo(baseJobId);
+    const hint = hasRowScope && rowScope?.allowedLabel
+        ? ` [Row tasks: ${rowScope.allowedLabel}]`
+        : bounds
+            ? ` [Array range: ${bounds.minIndex}-${bounds.maxIndex}]`
+            : '';
+
+    const rawInput = await vscode.window.showInputBox({
+        prompt: `Enter indices to ${action}. Formats: single (3), range (0-10), step (0-10:2), or list (0-2,5,8-12:2)${hint}`,
+        placeHolder: '3 or 1,3,5 or 0-10 or 0-20:2 or 0-2,5,8-12:2',
+        validateInput: (value) => validateArrayTaskInput(value, hasRowScope
+            ? { allowedRanges: rowScope?.allowedRanges, allowedLabel: rowScope?.allowedLabel }
+            : { bounds }),
+    });
+
+    if (!rawInput) {
+        return undefined;
+    }
+
+    const target = formatArrayTaskJobId(baseJobId, rawInput.trim());
+    const count = countJobs([target]);
+    if (count > 100) {
+        const confirmLabel = action === 'hold'
+            ? 'Hold Tasks'
+            : action === 'release'
+                ? 'Release Tasks'
+                : 'Yes, Cancel All';
+        const confirmation = await vscode.window.showWarningMessage(
+            `You are about to ${action} ${count} tasks in array ${baseJobId}. Are you sure?`,
+            { modal: true },
+            confirmLabel,
+        );
+        if (confirmation !== confirmLabel) {
+            return undefined;
+        }
+    }
+
+    return target;
+}
+
 /**
  * Reports a cancel that went through, first cancelling the dependents the user
  * chose to cancel with it. They go only after it, so none is cancelled for a
  * job that turned out not to be.
  */
-async function cancelDependentsAndReport(slurmService: SlurmService, message: string, dependents: readonly SlurmJob[]): Promise<void> {
+async function cancelDependentsAndReport(
+    slurmService: SlurmService,
+    message: string,
+    dependents: readonly SlurmJob[],
+    dependencies?: QueueDependencies,
+): Promise<void> {
     if (dependents.length === 0) {
         vscode.window.showInformationMessage(message);
         return;
     }
 
-    // A pending array goes whole, as its dependency holds back every pending
-    // task, but only its pending tasks: the ones already running stay
-    const result = await slurmService.cancelPendingJobs([...new Set(dependents.map((job) => extractBaseJobId(job.jobId)))]);
+    // Cancel whole pending array when every pending row of it is stranded,
+    // or exact task/range IDs when only a subset (e.g. aftercorr task) is stranded.
+    const cancelIds = dependencies
+        ? dependencies.pendingRowCancelIds(dependents)
+        : [...new Set(dependents.map((job) => job.jobId))];
+    const result = await slurmService.cancelPendingJobs(cancelIds);
     const count = countJobsBestEffort(dependents.map(job => job.jobId));
     if (result.success) {
         vscode.window.showInformationMessage(`${message}, along with ${count} dependent job${count === 1 ? '' : 's'}.`);
@@ -2079,8 +2325,8 @@ async function promptAndGetDependencyString(slurmService: SlurmService, excludeJ
                 }
                 const ids = value.split(',').map(s => s.trim());
                 for (const id of ids) {
-                    if (!/^\d+$/.test(id)) {
-                        return `Invalid Job ID: "${id}". Must be a number.`;
+                    if (!/^\d+(?:_(?:\d+|\*))?$/.test(id)) {
+                        return `Invalid Job ID: "${id}". Use a job ID (12345), array task (12345_3), or whole array (12345_*).`;
                     }
                 }
                 return null;
@@ -2106,7 +2352,9 @@ async function promptAndGetDependencyString(slurmService: SlurmService, excludeJ
                 .map(job => ({
                 label: `[${job.jobId}] ${job.name}`,
                 description: `State: ${getStateDescription(job.state)} · Partition: ${job.partition}`,
-                jobId: job.jobId,
+                // Slurm --dependency accepts a plain job ID or single task (`123_4`),
+                // not bracketed array masks (`123_[4-10%2]`), so use the base ID for masks.
+                jobId: job.jobId.includes('[') ? extractBaseJobId(job.jobId) : job.jobId,
                 alwaysShow: false
             }))
         ];
@@ -2137,8 +2385,8 @@ async function promptAndGetDependencyString(slurmService: SlurmService, excludeJ
                     if (value.trim()) {
                         const ids = value.split(',').map(s => s.trim());
                         for (const id of ids) {
-                            if (!/^\d+$/.test(id)) {
-                                return `Invalid Job ID: "${id}". Must be a number.`;
+                            if (!/^\d+(?:_(?:\d+|\*))?$/.test(id)) {
+                                return `Invalid Job ID: "${id}". Use a job ID (12345), array task (12345_3), or whole array (12345_*).`;
                             }
                         }
                     }
@@ -2199,5 +2447,6 @@ async function promptAndGetDependencyString(slurmService: SlurmService, excludeJ
     }
 
     const type = depTypeSelection.value;
-    return `${type}:${selectedJobIds.join(':')}`;
+    const uniqueJobIds = [...new Set(selectedJobIds)];
+    return `${type}:${uniqueJobIds.join(':')}`;
 }

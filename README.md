@@ -70,15 +70,15 @@ Connecting relies on OpenSSH connection sharing (`ControlMaster`), available on 
 
 ![My Jobs with running and pending jobs expanded to show resources, pending reasons, submit scripts, and logs](screenshots/active_jobs.png)
 
-Jobs are grouped by state, with progress bars showing elapsed time against the requested time limit. Pending jobs show readable reasons such as “Waiting for resources” and estimated start times when available. A job waiting on others names them with their IDs (`after train-a (1002) + train-b (1003)`), and one whose dependency can never be met says why, in red (`never runs: 998 failed`). The Pending header counts such jobs and can cancel them all at once.
+Jobs are grouped by status into **Running**, **Pending**, **Held**, **Never Runs**, **Completing**, and **Other** (Running and Pending stay visible even when empty; the rest appear when populated). Running jobs show progress bars for elapsed time against the requested time limit, with jobs nearing their wall-clock limit pinned to the top of **Running** (soonest to end first) and counted in the **Running** header (`N ending soon`). Pending jobs show readable reasons such as “Waiting for resources” and estimated start times when available. A job waiting on others names them with their IDs (`After train-a (1002) + train-b (1003)`), held jobs are grouped under **Held** (without misleading start estimates, and hiding Release on administrator holds), and jobs that cannot run—whether due to failed/circular dependencies or static policy violations such as deleted reservations or exceeded partition time limits—appear under **Never Runs** so you can inspect or cancel them all at once (while keeping downstream `afterany`/`afternotok`/`after` jobs that cancelling unlocks).
 
 The top of the view shows how many GPUs your running jobs hold, by type, for example `GPUs in use: 6   4× A100, 2× H200`, or `GPUs in use: 0` when they hold none.
 
 - **Inspect details:** Expand a job for its partition, resources, time limit, dependencies, and available logs.
-- **Find jobs:** Search by name, job ID, or pending reason.
-- **Cancel jobs:** Cancel one job, checked jobs, all active jobs, or just the running or pending group. When cancelling a job would leave pending jobs that need it to succeed unable to run, the confirmation lists them and offers to cancel them too.
-- **Hold and release:** Pause pending jobs or make them eligible to run again, individually or in bulk.
-- **Update dependencies:** Change or clear a pending job’s dependency.
+- **Find jobs:** Search by name, job ID, state/category (`running`, `pending`, `held`, `never runs`), or pending reason; active searches show a clickable `Filter: "…"` row with match counts and an inline clear button.
+- **Cancel jobs:** Cancel one job, checked jobs (with a toolbar **Deselect All** button whenever jobs are checked), all active jobs, or the running, pending, held, or never-run group (group actions apply only to checked jobs in that group when any are selected, or prompt for the whole group otherwise). When cancelling a job would leave pending jobs that need it to succeed unable to run, the confirmation lists them and offers to cancel them too.
+- **Hold and release:** Pause pending jobs or release user-held jobs individually, for checked jobs in a group, or for the whole group.
+- **Update dependencies:** Change or clear a pending or never-run job’s dependency.
 - **Copy IDs:** Copy a job ID; for arrays, the action copies the base array ID.
 - **Review scripts:** Open the current submit script and, when available, a copy saved when the extension first reads it for that job. The copy preserves the file at that point; it may differ from the version originally submitted to Slurm.
 
@@ -87,11 +87,14 @@ The top of the view shows how many GPUs your running jobs hold, by type, for exa
 
 Control arrays without entering commands in a terminal:
 
-- Cancel an entire array, only its pending tasks, or specific indices: `3`, `0-10`, `0-20:2`, or `1,3,5`.
-- Validate selected indices against the array’s bounds, with an extra confirmation when cancelling more than 100 tasks.
-- Change the maximum number of tasks allowed to run at once.
+- **Cancel** an entire array, only the tasks in that row (leaving sibling running, held, or never-run tasks untouched), or specific indices, ranges, stepped ranges, and mixed lists: `3`, `0-10`, `0-20:2`, or `0-2,5,8-12:2`.
+- **Hold and release** a compressed array row or specific tasks validated against that row’s indices, without touching sibling tasks in other categories or running tasks, while preserving the array’s `%throttle` label.
+- **Update dependencies** on a specific array task or compressed array row without overwriting sibling tasks’ dependencies.
+- **Split mixed arrays automatically:** Arrays whose tasks span categories or dependencies split into separate rows under **Pending**, **Held**, and **Never Runs** while keeping just-released tasks merged in **Pending**.
+- Validate selected indices against the array’s bounds (including stepped endpoints), with an extra confirmation when acting on more than 100 tasks.
+- Change the maximum number of tasks allowed to run at once (`ArrayTaskThrottle`).
 
-Array cancellation options appear on pending array entries. Running tasks are cancelled individually like other running jobs.
+Array-level menus appear on compressed pending/held/never-run array rows (`200_[0-9%2]`). Single split array tasks (`200_3`) and running tasks act directly on that single task.
 
 ### Job history and logs
 
