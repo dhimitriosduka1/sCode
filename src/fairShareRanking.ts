@@ -125,7 +125,7 @@ export function formatFairShareFactor(factor: number): string {
     return factor.toFixed(3);
 }
 
-/** Label for the Active Jobs header row. */
+/** Label for the My Jobs header row. */
 export function formatFairShareHeaderLabel(summary: FairShareSummary): string {
     return `⚖️ Your fair share: ${formatFairShareFactor(summary.fairShareFactor)}`;
 }
@@ -137,7 +137,7 @@ const ACCOUNT_SOURCE_NOTES: Record<Exclude<FairShareAccountSource, 'only'>, stri
 };
 
 /**
- * Tooltip for the Active Jobs header row: how to read the factor and, for
+ * Tooltip for the My Jobs header row: how to read the factor and, for
  * users with several accounts, each account's standing with the shown one marked.
  */
 export function formatFairShareTooltip(summary: FairShareSummary): string {

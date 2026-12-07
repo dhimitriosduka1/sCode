@@ -1008,7 +1008,7 @@ export function activate(context: vscode.ExtensionContext) {
         );
     });
 
-    // Register set autorefresh interval command (the watch icon in the Active Jobs toolbar)
+    // Register set autorefresh interval command (the watch icon in the My Jobs toolbar)
     const setAutoRefreshIntervalCommand = vscode.commands.registerCommand('slurmJobs.setAutoRefreshInterval', async () => {
         const { enabled, interval } = getAutoRefreshConfig();
         const seconds = await pickRefreshInterval({

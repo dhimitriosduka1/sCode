@@ -87,9 +87,9 @@
         },
         {
           "id": "slurmJobs",
-          "name": "Active Jobs",
+          "name": "My Jobs",
           "icon": "$(tasklist)",
-          "contextualTitle": "SLURM Active Jobs",
+          "contextualTitle": "SLURM My Jobs",
           "when": "slurmClusterManager.slurmStatus == available"
         },
         {
@@ -711,7 +711,7 @@
         "slurmClusterManager.showFairShare": {
           "type": "boolean",
           "default": true,
-          "description": "Show Slurm fair share standing: your Fair Tree factor in the active jobs list, per-user factors in the Hall of Shame, and the priority breakdown for pending jobs. Requires a cluster with Slurm accounting and the multifactor priority plugin."
+          "description": "Show Slurm fair share standing: your Fair Tree factor in My Jobs, per-user factors in the Hall of Shame, and the priority breakdown for pending jobs. Requires a cluster with Slurm accounting and the multifactor priority plugin."
         },
         "slurmClusterManager.showOpenLogsSideBySideButton": {
           "type": "boolean",

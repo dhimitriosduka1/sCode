@@ -152,7 +152,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
         this._onDidChangeTreeData.event;
 
     private slurmService: SlurmService;
-    /** The copies Active Jobs kept of each job's submit script */
+    /** The copies My Jobs kept of each job's submit script */
     private scriptCache?: SubmitScriptCache;
     private cachedJobs: HistoryJob[] = [];
     private cachedSlurmAvailable: boolean | null = null;
@@ -405,7 +405,7 @@ export class JobHistoryProvider implements vscode.TreeDataProvider<vscode.TreeIt
         children.push(new HistoryDetailItem('Started', job.startTime, 'calendar'));
         children.push(new HistoryDetailItem('Ended', job.endTime, 'calendar'));
 
-        // The copy Active Jobs kept while the job was queued or running, if it saw the job
+        // The copy My Jobs kept while the job was queued or running, if it saw the job
         const cluster = this.slurmService.getAccount().cluster;
         const cachedScript = this.scriptCache?.getCachedScriptPath(job.jobId, cluster);
         if (cachedScript) {

@@ -38,7 +38,7 @@ const FULL_ARRAY_IDS = 'env SLURM_BITSTR_LEN=0';
 
 /**
  * Fair share moves on the order of hours, so a single `sshare` call is shared
- * between every consumer (Hall of Shame, Active Jobs) for this long. Keeps the
+ * between every consumer (Hall of Shame, My Jobs) for this long. Keeps the
  * job refresh path at one extra command instead of one per view.
  */
 export const FAIR_SHARE_CACHE_TTL_MS = 5 * 60 * 1000;

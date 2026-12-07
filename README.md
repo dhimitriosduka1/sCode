@@ -45,11 +45,11 @@ SLURM Cluster Manager brings your cluster workflow into the editor. Follow runni
 
 2. **Install the extension on the cluster.** In the connected VS Code window, open **Extensions**, search for **SLURM Cluster Manager**, and install it on the **SSH host**. You can also find it on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=DhimitriosDuka.slurm-cluster-manager) or [Open VSX](https://open-vsx.org/extension/DhimitriosDuka/slurm-cluster-manager).
 
-3. **Open the SLURM sidebar.** Click **SLURM Cluster** in the Activity Bar on the left. **Active Jobs** shows your running and queued jobs; **GPU Partition Usage** helps you compare partitions before submitting.
+3. **Open the SLURM sidebar.** Click **SLURM Cluster** in the Activity Bar on the left. **My Jobs** shows your running and queued jobs; **GPU Partition Usage** helps you compare partitions before submitting.
 
 4. **Submit a script.** Open a script containing `#SBATCH` directives, save your changes, and click **▶** in the editor title bar. To make the new job wait for another job, use the adjacent **link icon** to choose a dependency instead.
 
-5. **Follow your job.** Find it in **Active Jobs** and expand it to inspect its status and resources. Once it starts, click **stdout** or **stderr** to open its logs. Use the **refresh button** for an update, or the **watch icon** to enable automatic refresh. Finished jobs appear in **Job History**.
+5. **Follow your job.** Find it in **My Jobs** and expand it to inspect its status and resources. Once it starts, click **stdout** or **stderr** to open its logs. Use the **refresh button** for an update, or the **watch icon** to enable automatic refresh. Finished jobs appear in **Job History**.
 
 ## Connecting over SSH
 
@@ -66,9 +66,9 @@ Connecting relies on OpenSSH connection sharing (`ControlMaster`), available on 
 
 ## Features
 
-### Active jobs
+### My Jobs
 
-![Active Jobs with running and pending jobs expanded to show resources, pending reasons, submit scripts, and logs](screenshots/active_jobs.png)
+![My Jobs with running and pending jobs expanded to show resources, pending reasons, submit scripts, and logs](screenshots/active_jobs.png)
 
 Jobs are grouped by state, with progress bars showing elapsed time against the requested time limit. Pending jobs show readable reasons such as “Waiting for resources” and estimated start times when available. A job waiting on others names them with their IDs (`after train-a (1002) + train-b (1003)`), and one whose dependency can never be met says why, in red (`never runs: 998 failed`). The Pending header counts such jobs and can cancel them all at once.
 
@@ -99,7 +99,7 @@ Array cancellation options appear on pending array entries. Running tasks are ca
 
 Browse completed, failed, timed-out, and cancelled jobs, grouped by day. The default range is **7 days**; choose 1 day, 30 days, or a custom lookback from the toolbar. Search by name, job ID, or how a job ended (`failed`, `timeout`), and page through longer histories.
 
-Expand a job to see its exit code, partition, nodes, CPUs, peak memory when reported, and start and end times. Open available stdout and stderr files from the job’s row or its details, and the copy of its submit script kept while Active Jobs listed it.
+Expand a job to see its exit code, partition, nodes, CPUs, peak memory when reported, and start and end times. Open available stdout and stderr files from the job’s row or its details, and the copy of its submit script kept while My Jobs listed it.
 
 For running and finished jobs, **Open Stdout and Stderr Side by Side** opens both logs in a split editor. If both streams use the same file, it opens once.
 
@@ -133,7 +133,7 @@ Use these figures to compare current availability; actual start times also depen
 
 ### Fair share and priority
 
-The top of **Active Jobs** shows your fair share factor, for example `⚖️ Your fair share: 0.214`. With Fair Tree, a higher factor indicates a stronger fair share standing. It is one component of [Slurm’s job priority calculation](https://slurm.schedmd.com/priority_multifactor.html), not a queue position or start-time estimate.
+The top of **My Jobs** shows your fair share factor, for example `⚖️ Your fair share: 0.214`. With Fair Tree, a higher factor indicates a stronger fair share standing. It is one component of [Slurm’s job priority calculation](https://slurm.schedmd.com/priority_multifactor.html), not a queue position or start-time estimate.
 
 Fair share is tracked per account. The view prioritises an account used by your active jobs, then your default account when available. Hover the row to inspect all your accounts.
 
@@ -145,9 +145,9 @@ These details require Slurm accounting and the multifactor priority plugin. Disa
 
 - **Cluster Overview:** Compare Slurm accounts by allocated GPUs, GPU types, and share of the allocated GPU pool. Hover an account to see its top users.
 - **Hall of Shame:** View users ranked by allocated GPUs. Each row shows the user's GPUs, their share of the cluster's GPUs in use, and their fair share (FS) with the partition it applies to, for example `24 GPUs (25%) · FS 0.420 (gpu-h100)`; expand it for their accounts, GPU jobs, GPU types, and the fair share of every account they have, A to Z. The top three get 🦈 Node Nom-Nom, 🐨 CUDA Cuddler and 🐼 Batch Bandit, and your own row remains visible even outside the configured top count.
-- **Maintenance warnings:** Active Jobs, GPU Partition Usage, and Cluster Overview show upcoming or active reservations flagged `MAINT`, with affected nodes and times on hover.
+- **Maintenance warnings:** My Jobs, GPU Partition Usage, and Cluster Overview show upcoming or active reservations flagged `MAINT`, with affected nodes and times on hover.
 
-Cluster Overview and Hall of Shame fetch data on first opening or explicit refresh. Active Jobs, Job History, both Partition Usage views, Cluster Overview and Hall of Shame show when their data was last refreshed in their title bar, next to their name.
+Cluster Overview and Hall of Shame fetch data on first opening or explicit refresh. My Jobs, Job History, both Partition Usage views, Cluster Overview and Hall of Shame show when their data was last refreshed in their title bar, next to their name.
 
 ## Configuration
 
@@ -157,7 +157,7 @@ All settings below use the `slurmClusterManager.` prefix, for example `slurmClus
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `autoRefreshEnabled` | `false` | Automatically refresh Active Jobs and Job History. |
+| `autoRefreshEnabled` | `false` | Automatically refresh My Jobs and Job History. |
 | `autoRefreshInterval` | `30` | Seconds between job refreshes, from `5` to `3600`. |
 | `partitionRefreshInterval` | `5` | Minutes between partition refreshes; `0` disables background refresh. Maximum: `120`. |
 | `confirmCancelJob` | `true` | Ask before cancelling a job. |
@@ -174,10 +174,10 @@ The extension runs Slurm commands on the host where it is installed, or over SSH
 
 | Feature | When it queries Slurm |
 | --- | --- |
-| Active Jobs and Job History | When views need data, on refresh, and after relevant job actions. Optional auto-refresh defaults to every 30 seconds and is off initially. All active jobs’ details come from one `squeue` request. Expanding a historical job, or opening its logs from its row, may also query its log paths. |
+| My Jobs and Job History | When views need data, on refresh, and after relevant job actions. Optional auto-refresh defaults to every 30 seconds and is off initially. All active jobs’ details come from one `squeue` request. Expanding a historical job, or opening its logs from its row, may also query its log paths. |
 | Partition data | At startup, on manual refresh, and every 5 minutes by default. Suggestions, hovers, and GPU warnings reuse the shared snapshot. |
 | Cluster Overview and Hall of Shame | On first opening or explicit refresh; no periodic polling. |
-| Fair share | A shared `sshare` result is cached for 5 minutes. Manually refreshing Active Jobs or Hall of Shame invalidates it. |
+| Fair share | A shared `sshare` result is cached for 5 minutes. Manually refreshing My Jobs or Hall of Shame invalidates it. |
 | Pending-job priority | `sprio` is queried when pending jobs are loaded and `showFairShare` is enabled. |
 
 Scheduled job and partition refreshes pause while the VS Code window is unfocused. Increase the intervals or disable background refresh to reduce polling. A refresh asked for while a view loads runs once that load finishes, however many were asked for, and the view’s refresh button is greyed out while it loads. When connected over SSH, open logs are checked for new output every 5 seconds (30 seconds for logs over 10 MB) while the window is focused, in one SSH call for all of them.

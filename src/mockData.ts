@@ -514,7 +514,7 @@ export const MOCK_SQUEUE_PARTITION_JOBS_OUTPUT = [
 // Fair Tree ranking.
 /**
  * Mock `sshare` output, with the current user added under two accounts so
- * the Active Jobs fair share row shows in mock mode: atlas_lab, where the
+ * the My Jobs fair share row shows in mock mode: atlas_lab, where the
  * mock jobs run and the mock default account, and vision_lab, which has the
  * better standing but isn't the one their jobs are charged to.
  */

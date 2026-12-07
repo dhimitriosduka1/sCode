@@ -17,7 +17,7 @@ const recordings = {
     { title: 'Hold, release, cancel', src: 'assets/demos/job-actions.mp4', shape: SIDEBAR, description: 'Hold a pending job so it can’t start, and release it when you’re ready. Cancel asks first. Use the checkboxes, or the Running and Pending rows, to act on many jobs at once.' },
     { title: 'Job arrays', src: 'assets/demos/job-arrays.mp4', shape: SIDEBAR, description: 'Change how many tasks may run at once without resubmitting the array. Cancel all of it, only the tasks still waiting, or indices like 8-10 or 0-20:2.' },
     { title: 'Dependencies', src: 'assets/demos/dependencies.mp4', shape: SIDEBAR, description: 'Make a pending job wait for others, with afterok or another condition, and clear it again when plans change. To set one at submit time, use the link button next to ▶.' },
-    { title: 'Search', src: 'assets/demos/search.mp4', shape: SIDEBAR, description: 'Type part of a job name, an ID, or a pending reason, and Active Jobs narrows to what matches. Clear the search to see everything again.' },
+    { title: 'Search', src: 'assets/demos/search.mp4', shape: SIDEBAR, description: 'Type part of a job name, an ID, or a pending reason, and My Jobs narrows to what matches. Clear the search to see everything again.' },
   ],
   logs: [
     { title: 'Stdout and stderr', src: 'assets/demos/logs.mp4', shape: EDITOR, description: 'Open a job’s stdout or stderr from its row, or both side by side. Log paths with %j, %x, %a, or ~ are worked out for you, so there’s no hunting for slurm-91001.out.' },

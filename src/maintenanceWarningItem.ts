@@ -8,7 +8,7 @@ import {
 
 /**
  * Tree item warning about an upcoming or in-progress cluster maintenance
- * window. Shared across every tree view (Active Jobs, GPU Partition Usage,
+ * window. Shared across every tree view (My Jobs, GPU Partition Usage,
  * Cluster Overview, ...) so the warning looks and behaves identically
  * everywhere it appears.
  */
