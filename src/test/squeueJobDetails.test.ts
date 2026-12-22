@@ -117,4 +117,30 @@ describe('job details from one squeue request', () => {
         assert.equal(job.stdoutPath, '/home/ada/train.out');
         assert.ok(commands.includes('scontrol show job 7'));
     });
+
+    it('captures the cluster UTC offset appended to squeue output for startTime math', async () => {
+        const service = new SlurmService(undefined, undefined, async (command) => {
+            if (command === SQUEUE_JOB_DETAILS_COMMAND) {
+                return { stdout: '', stderr: '' };
+            }
+            if (command.startsWith('env SLURM_BITSTR_LEN=0 squeue -u $USER --noheader --format=')) {
+                return {
+                    stdout: [
+                        '9|waiter|PD|0:00|gpu|N/A|1:00:00|2026-12-22T20:14:00|Resources|lab',
+                        '__SLURM_CLUSTER_TZ__=+0100',
+                    ].join('\n'),
+                    stderr: '',
+                };
+            }
+            if (command === 'scontrol show job 9') {
+                return { stdout: 'JobId=9 StdOut=N/A StdErr=N/A Command=N/A WorkDir=/home/ada', stderr: '' };
+            }
+            return { stdout: '', stderr: '' };
+        }, () => false, () => ({ username: 'ada', homeDir: '/home/ada' }));
+
+        const [job] = await service.getJobs();
+        assert.equal(job.jobId, '9');
+        assert.equal(job.startTime, '2026-12-22T20:14:00');
+        assert.equal(job.clusterUtcOffsetMinutes, 60);
+    });
 });

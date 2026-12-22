@@ -173,12 +173,117 @@ export function describeEndingSoonCount(count: number): string | undefined {
     return count > 0 ? `${count} ending soon` : undefined;
 }
 
+const EXPLICIT_TZ_PATTERN = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const LOCAL_ISO_PATTERN = /^\s*(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*$/;
+/** Ignore clearly stale Slurm StartTime values further in the past than this grace window. */
+const STALE_START_TIME_GRACE_MS = 30 * 60 * 1000;
+
+/**
+ * Parses a pending job's estimated `startTime` into epoch ms, interpreting
+ * timezone-less cluster-local ISO timestamps using `clusterUtcOffsetMinutes`
+ * when available so countdowns stay accurate over SSH across timezones.
+ */
+export function parseJobStartTimeMs(
+    job: Pick<SlurmJob, 'startTime' | 'clusterUtcOffsetMinutes'>,
+): number | undefined {
+    const raw = job.startTime?.trim();
+    if (!raw || raw === 'N/A' || raw === 'Unknown' || raw === 'None' || raw === 'TBD') {
+        return undefined;
+    }
+
+    if (EXPLICIT_TZ_PATTERN.test(raw)) {
+        const ms = Date.parse(raw);
+        return Number.isNaN(ms) ? undefined : ms;
+    }
+
+    if (job.clusterUtcOffsetMinutes !== undefined) {
+        const match = LOCAL_ISO_PATTERN.exec(raw);
+        if (match) {
+            const year = Number(match[1]);
+            const month = Number(match[2]);
+            const day = Number(match[3]);
+            const hour = Number(match[4]);
+            const minute = Number(match[5]);
+            const second = match[6] ? Number(match[6]) : 0;
+            const ms = match[7] ? Number(match[7].slice(0, 3).padEnd(3, '0')) : 0;
+            return Date.UTC(year, month - 1, day, hour, minute, second, ms) - job.clusterUtcOffsetMinutes * 60_000;
+        }
+    }
+
+    const ms = Date.parse(raw);
+    return Number.isNaN(ms) ? undefined : ms;
+}
+
+export interface NextPendingStart {
+    job: SlurmJob;
+    startMs: number;
+    /** Header note shown on Pending, e.g. `Next ~14m`, `Next ~2h 15m`, or `Next soon` */
+    headerLabel: string;
+}
+
+/**
+ * Formats the relative countdown shown on the `Pending (N)` header, e.g.
+ * `Next ~14m`, `Next ~1h 30m`, `Next ~2d 4h`, or `Next soon` when under a minute
+ * (or slightly past a just-elapsed Slurm estimate).
+ */
+export function formatNextPendingStartLabel(startMs: number, nowMs: number): string {
+    const diffMs = startMs - nowMs;
+    if (diffMs < 60_000) {
+        return 'Next soon';
+    }
+    const roundedMinutes = Math.round(diffMs / 60_000);
+    return `Next ~${formatDuration(roundedMinutes * 60)}`;
+}
+
+/**
+ * Finds the pending job with the soonest valid Slurm estimated start time.
+ * Ignores held jobs, never-run jobs, jobs without a parseable `StartTime`, and
+ * stale estimates further than 30 minutes in the past.
+ */
+export function findNextPendingStart(
+    jobs: readonly SlurmJob[],
+    dependencies?: QueueDependencies,
+    now: Date = new Date(),
+): NextPendingStart | undefined {
+    const nowMs = now.getTime();
+    let best: { job: SlurmJob; startMs: number } | undefined;
+
+    for (const job of jobs) {
+        if (getJobStatusCategory(job, dependencies?.describe(job)) !== 'pending') {
+            continue;
+        }
+        const startMs = parseJobStartTimeMs(job);
+        if (startMs === undefined || startMs < nowMs - STALE_START_TIME_GRACE_MS) {
+            continue;
+        }
+        if (!best || startMs < best.startMs || (startMs === best.startMs && parseInt(job.jobId, 10) < parseInt(best.job.jobId, 10))) {
+            best = { job, startMs };
+        }
+    }
+
+    if (!best) {
+        return undefined;
+    }
+
+    return {
+        job: best.job,
+        startMs: best.startMs,
+        headerLabel: formatNextPendingStartLabel(best.startMs, nowMs),
+    };
+}
+
 /**
  * Order a category's jobs for display. Running pins near-time-limit jobs to
- * the top (soonest to end first), then sorts newest-first by job ID like every
- * other category.
+ * the top (soonest to end first), Pending pins jobs with a valid estimated
+ * start time to the top (soonest to start first), and everything else sorts
+ * newest-first by job ID with split array tasks ascending.
  */
-export function sortCategoryJobs(category: StatusCategory, jobs: readonly SlurmJob[]): SlurmJob[] {
+export function sortCategoryJobs(
+    category: StatusCategory,
+    jobs: readonly SlurmJob[],
+    now: Date = new Date(),
+): SlurmJob[] {
+    const nowMs = now.getTime();
     const sorted = [...jobs];
     sorted.sort((a, b) => {
         if (category === 'running') {
@@ -192,6 +297,19 @@ export function sortCategoryJobs(category: StatusCategory, jobs: readonly SlurmJ
                     - calculateRemainingSeconds(b.time, b.timeLimit);
                 if (diff !== 0) {
                     return diff;
+                }
+            }
+        }
+        if (category === 'pending') {
+            const aRaw = parseJobStartTimeMs(a);
+            const bRaw = parseJobStartTimeMs(b);
+            const aStart = aRaw !== undefined && aRaw >= nowMs - STALE_START_TIME_GRACE_MS ? aRaw : undefined;
+            const bStart = bRaw !== undefined && bRaw >= nowMs - STALE_START_TIME_GRACE_MS ? bRaw : undefined;
+            if (aStart !== undefined || bStart !== undefined) {
+                if (aStart === undefined) { return 1; }
+                if (bStart === undefined) { return -1; }
+                if (aStart !== bStart) {
+                    return aStart - bStart;
                 }
             }
         }
