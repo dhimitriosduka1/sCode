@@ -123,6 +123,11 @@ export interface SlurmJob {
      * and before it started for one that has. From squeue's PendingTime.
      */
     queuedSeconds?: number;
+    /**
+     * Cluster UTC offset in minutes when observed (e.g. +60 for CET, -300 for EST),
+     * used to interpret timezone-less cluster-local `startTime` strings accurately over SSH.
+     */
+    clusterUtcOffsetMinutes?: number;
 }
 
 /**
@@ -618,6 +623,22 @@ export function isNearTimeLimit(job: SlurmJob): boolean {
     // real limit, so the remainder here is never the -1 "cannot tell" case.
     const remaining = calculateRemainingSeconds(job.time, job.timeLimit);
     return remaining <= TIME_LIMIT_WARNING_MAX_REMAINING_SECONDS;
+}
+
+const CLUSTER_TZ_HEADER_PREFIX = '__SLURM_CLUSTER_TZ__=';
+
+function parseUtcOffsetMinutes(raw: string): number | undefined {
+    const match = /^([+-])(\d{2}):?(\d{2})$/.exec(raw.trim());
+    if (!match) {
+        return undefined;
+    }
+    const sign = match[1] === '-' ? -1 : 1;
+    const hours = Number(match[2]);
+    const minutes = Number(match[3]);
+    if (hours > 14 || minutes >= 60) {
+        return undefined;
+    }
+    return sign * (hours * 60 + minutes);
 }
 
 /**
@@ -1982,16 +2003,27 @@ export class SlurmService {
 
         try {
             // Format: JobID|Name|State|Time|Partition|NodeList|TimeLimit|StartTime|Reason|Account
+            // Appending the cluster's UTC offset keeps the `squeue` command prefix intact
+            // while letting Pending's "Next ~14m" countdown stay accurate across SSH timezones.
             const { stdout } = await this.commandRunner(
-                `${FULL_ARRAY_IDS} squeue -u $USER --noheader --format="%i|%j|%t|%M|%P|%N|%l|%S|%r|%a"`,
+                `${FULL_ARRAY_IDS} squeue -u $USER --noheader --format="%i|%j|%t|%M|%P|%N|%l|%S|%r|%a" && printf '${CLUSTER_TZ_HEADER_PREFIX}%s\\n' "$(date +%z 2>/dev/null)"`,
                 { maxBuffer: 32 * 1024 * 1024 },
             );
 
             const jobs: SlurmJob[] = [];
             const lines = stdout.trim().split('\n');
+            let clusterUtcOffsetMinutes: number | undefined;
+
+            for (const rawLine of lines) {
+                const trimmed = rawLine.trim();
+                if (trimmed.startsWith(CLUSTER_TZ_HEADER_PREFIX)) {
+                    clusterUtcOffsetMinutes = parseUtcOffsetMinutes(trimmed.slice(CLUSTER_TZ_HEADER_PREFIX.length));
+                }
+            }
 
             for (const line of lines) {
-                if (!line.trim()) {
+                const trimmed = line.trim();
+                if (!trimmed || trimmed.startsWith(CLUSTER_TZ_HEADER_PREFIX)) {
                     continue;
                 }
 
@@ -2016,6 +2048,10 @@ export class SlurmService {
                         workDir: 'N/A',
                     };
 
+                    if (clusterUtcOffsetMinutes !== undefined) {
+                        job.clusterUtcOffsetMinutes = clusterUtcOffsetMinutes;
+                    }
+
                     if (state === 'PD') {
                         job.pendingReason = normalizePendingReason(parts[8]);
                     }
@@ -2032,6 +2068,13 @@ export class SlurmService {
             // Split collapsed array rows whose pending reason mixes categories
             // (e.g. Priority,DependencyNeverSatisfied or Priority,JobHeldUser) per task
             const { jobs: resolvedJobs, fallbackDetailSource } = await this.splitMixedArrayRows(jobs);
+            if (clusterUtcOffsetMinutes !== undefined) {
+                for (const job of resolvedJobs) {
+                    if (job.clusterUtcOffsetMinutes === undefined) {
+                        job.clusterUtcOffsetMinutes = clusterUtcOffsetMinutes;
+                    }
+                }
+            }
 
             // Detailed info (stdout, stderr, command) for all jobs in one request; scontrol
             // per job only for jobs squeue did not report it for (e.g. an older Slurm)

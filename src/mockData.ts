@@ -19,6 +19,10 @@ import type {
 
 
 export function createMockJobs(): SlurmJob[] {
+    const nowMs = Date.now();
+    const in14m = new Date(nowMs + 14 * 60 * 1000).toISOString();
+    const in75m = new Date(nowMs + 75 * 60 * 1000).toISOString();
+
     return [
         {
             jobId: '91001',
@@ -73,7 +77,7 @@ export function createMockJobs(): SlurmJob[] {
             stdoutPath: 'N/A',
             stderrPath: 'N/A',
             timeLimit: '04:00:00',
-            startTime: '2099-01-02T03:04:00.000Z',
+            startTime: in14m,
             workDir: '/work/atlas_lab/sweeps/large-sweep',
             submitScript: '/work/atlas_lab/slurm/large-sweep.sbatch',
             gpuCount: 4,
@@ -173,7 +177,7 @@ export function createMockJobs(): SlurmJob[] {
             stdoutPath: 'N/A',
             stderrPath: 'N/A',
             timeLimit: '00:30:00',
-            startTime: '2099-01-02T04:00:00.000Z',
+            startTime: in75m,
             workDir: '/work/render_lab/postprocess/array',
             submitScript: '/work/render_lab/slurm/array-postprocess.sbatch',
             gpuCount: 1,
@@ -193,7 +197,7 @@ export function createMockJobs(): SlurmJob[] {
             stdoutPath: 'N/A',
             stderrPath: 'N/A',
             timeLimit: '00:30:00',
-            startTime: '2099-01-02T04:00:00.000Z',
+            startTime: in75m,
             workDir: '/work/render_lab/postprocess/array',
             submitScript: '/work/render_lab/slurm/array-postprocess.sbatch',
             gpuCount: 1,

@@ -3,6 +3,8 @@ import * as assert from 'node:assert/strict';
 import { SlurmJob } from '../slurmService';
 import {
     describeEndingSoonCount,
+    findNextPendingStart,
+    formatNextPendingStartLabel,
     formatSearchMatchSummary,
     getCategoryContextValue,
     getJobContextValue,
@@ -10,6 +12,7 @@ import {
     getSlurmJobRowParts,
     groupJobsByStatusCategory,
     matchesActiveJobSearch,
+    parseJobStartTimeMs,
     partitionSafeCategoryActionRows,
     selectCategoryActionJobs,
     shouldShowStatusCategory,
@@ -444,5 +447,62 @@ describe('Running category ending-soon sorting and header note', () => {
         assert.equal(describeEndingSoonCount(0), undefined);
         assert.equal(describeEndingSoonCount(1), '1 ending soon');
         assert.equal(describeEndingSoonCount(3), '3 ending soon');
+    });
+});
+
+describe('Pending category next estimated start and sorting', () => {
+    const now = new Date('2026-12-22T18:00:00Z');
+
+    it('interprets timezone-less cluster start times using clusterUtcOffsetMinutes', () => {
+        // 19:14 CET (+01:00) == 18:14 UTC (14 minutes from now)
+        const parsed = parseJobStartTimeMs({
+            startTime: '2026-12-22T19:14:00',
+            clusterUtcOffsetMinutes: 60,
+        });
+        assert.equal(parsed, Date.parse('2026-12-22T18:14:00Z'));
+
+        // Explicit Z ignores clusterUtcOffsetMinutes
+        assert.equal(
+            parseJobStartTimeMs({ startTime: '2026-12-22T18:14:00Z', clusterUtcOffsetMinutes: 60 }),
+            Date.parse('2026-12-22T18:14:00Z'),
+        );
+        assert.equal(parseJobStartTimeMs({ startTime: 'N/A' }), undefined);
+        assert.equal(parseJobStartTimeMs({ startTime: 'Unknown' }), undefined);
+    });
+
+    it('formats the Pending header label with proper casing across durations', () => {
+        const nowMs = now.getTime();
+        assert.equal(formatNextPendingStartLabel(nowMs - 5 * 60_000, nowMs), 'Next soon');
+        assert.equal(formatNextPendingStartLabel(nowMs + 30_000, nowMs), 'Next soon');
+        assert.equal(formatNextPendingStartLabel(nowMs + 14 * 60_000, nowMs), 'Next ~14m');
+        assert.equal(formatNextPendingStartLabel(nowMs + 95 * 60_000, nowMs), 'Next ~1h 35m');
+        assert.equal(formatNextPendingStartLabel(nowMs + 52 * 3600_000, nowMs), 'Next ~2d 4h');
+    });
+
+    it('picks the soonest eligible pending job and ignores held, never-run, N/A, and stale past times', () => {
+        const queue = [
+            job({ jobId: '100', state: 'PD', pendingReason: 'JobHeldUser', startTime: '2026-12-22T18:02:00Z' }),
+            job({ jobId: '101', state: 'PD', pendingReason: 'DependencyNeverSatisfied', startTime: '2026-12-22T18:03:00Z' }),
+            job({ jobId: '102', state: 'PD', pendingReason: 'Priority', startTime: '2026-12-22T17:00:00Z' }), // stale >30m in past
+            job({ jobId: '103', state: 'PD', pendingReason: 'Priority', startTime: 'Unknown' }),
+            job({ jobId: '104', state: 'PD', name: 'later-run', pendingReason: 'Resources', startTime: '2026-12-22T19:30:00Z' }),
+            job({ jobId: '105', state: 'PD', name: 'sooner-run', pendingReason: 'Resources', startTime: '2026-12-22T19:14:00', clusterUtcOffsetMinutes: 60 }),
+        ];
+
+        const next = findNextPendingStart(queue, new QueueDependencies(queue), now);
+        assert.equal(next?.job.jobId, '105');
+        assert.equal(next?.headerLabel, 'Next ~14m');
+
+        assert.equal(findNextPendingStart([queue[0], queue[1], queue[2], queue[3]], new QueueDependencies(queue), now), undefined);
+    });
+
+    it('pins pending jobs with valid estimated start times to the top (soonest first), then newest job ID first', () => {
+        const noEstimateNew = job({ jobId: '300', state: 'PD', pendingReason: 'Priority', startTime: 'N/A' });
+        const noEstimateOld = job({ jobId: '250', state: 'PD', pendingReason: 'Priority', startTime: 'Unknown' });
+        const inTwoHours = job({ jobId: '200', state: 'PD', pendingReason: 'Resources', startTime: '2026-12-22T20:00:00Z' });
+        const inTenMin = job({ jobId: '150', state: 'PD', pendingReason: 'Resources', startTime: '2026-12-22T18:10:00Z' });
+
+        const sorted = sortCategoryJobs('pending', [noEstimateOld, inTwoHours, noEstimateNew, inTenMin], now);
+        assert.deepEqual(sorted.map(j => j.jobId), ['150', '200', '300', '250']);
     });
 });

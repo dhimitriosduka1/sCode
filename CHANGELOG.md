@@ -4,6 +4,9 @@ All notable changes to the SLURM Cluster Manager extension will be documented in
 
 ## [Unreleased]
 
+### Added
+- **Next Estimated Start On Pending Header**: **Pending** in **My Jobs** now surfaces the soonest Slurm backfill start estimate right on the category header (`Pending (18)   Next ~14m`, or `Next soon` when imminent, omitted cleanly when Slurm reports `N/A`), with a tooltip naming the job, estimated start time, and partition. Jobs with a valid estimated start time are pinned to the top of **Pending** (soonest first), and `squeue` captures the cluster's UTC offset in the same call so countdowns stay accurate over SSH across timezones.
+
 ## [1.10.0] - 2026-12-07
 
 ### Added

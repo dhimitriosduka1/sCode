@@ -13,6 +13,7 @@ import {
 } from './fairShareRanking';
 import {
     describeEndingSoonCount,
+    findNextPendingStart,
     formatSearchMatchSummary,
     getCategoryContextValue,
     getJobContextValue,
@@ -31,7 +32,7 @@ import { RefreshGate } from './refreshGate';
 import { showRefreshTime } from './leaderboardRefreshTime';
 import { SubmitScriptCache } from './submitScriptCache';
 import { formatGpuTypeBreakdown, summarizeRunningGpus, UserGpuUsage } from './userGpuUsage';
-import { countJobsBestEffort } from './jobCount';
+import { countJobsBestEffort, formatDisplayJobId } from './jobCount';
 
 import { formatTooltipMarkdown, TooltipDetail } from './tooltipMarkdown';
 
@@ -93,6 +94,25 @@ export class StatusCategoryItem extends vscode.TreeItem {
                 jobs.filter(isNearTimeLimit).map(job => job.jobId),
             );
             this.description = describeEndingSoonCount(endingSoonCount);
+        } else if (category === 'pending' && jobs && jobs.length > 0) {
+            const nextStart = findNextPendingStart(jobs, dependencies);
+            if (nextStart) {
+                this.description = nextStart.headerLabel;
+                const estimatedDate = new Date(nextStart.startMs);
+                const now = new Date();
+                const estimatedStr = estimatedDate.toDateString() === now.toDateString()
+                    ? estimatedDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+                    : estimatedDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+                this.tooltip = new vscode.MarkdownString(formatTooltipMarkdown({
+                    title: 'Pending Jobs',
+                    summary: `Next estimated start: ${nextStart.job.name} (${formatDisplayJobId(nextStart.job.jobId)})`,
+                    details: [
+                        { label: 'Estimated start', value: `~${estimatedStr}` },
+                        { label: 'Partition', value: nextStart.job.partition },
+                    ],
+                    note: 'Slurm backfill estimates shift as cluster load changes.',
+                }));
+            }
         }
         this.contextValue = getCategoryContextValue(category, jobs ?? []);
     }
